@@ -47,10 +47,10 @@ Open Settings and use the labeled Language menu on the left: **System**, **ç®€ä½
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
 - Independently measures HTTPS response times to ChatGPT and Google.
 - Opens Codex and a user-selected proxy app; it does not change proxy settings or connect a VPN.
-- Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional alert sound, and quit confirmation.
+- Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
 - Keeps the overview and settings at the same compact size. Reopening the popover returns to the overview.
 
-Quota refreshes every 5 minutes; network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only signal. The optional alert sound, if enabled, still fires at most once per incident after 5 consecutive failures, with a 30-minute minimum interval; 3 successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
+Quota refreshes every 5 minutes; network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
 
 ## Build and run
 
@@ -76,7 +76,7 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 
 1. **Version**: the command above should print the candidate you installed (adjust the path for a `~/Applications` install).
 2. **Menu-bar colours**: the outer arc is the weekly quota; a slow center dot should be the same orange as the panel swatch, with green for normal and red for unreachable.
-3. **No alert**: turn off the proxy or disconnect the network, then wait about five 30-second probes or press refresh once. Only the icon and panel should change; no modal alert appears. An enabled alert sound may fire at most once.
+3. **No modal alert**: turn off the proxy or disconnect the network, then wait for 2 consecutive probes. Only the icon and panel should change; no modal alert appears. An enabled failure sound may fire once on the second failure.
 4. **Rollback**: quit the app and move the backup directory printed by the installer (`/Applications/.ai-dock-backup.*/AI Dock.app`) back to the original location.
 
 ## Network and privacy

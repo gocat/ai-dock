@@ -121,7 +121,7 @@ Not verified: real lid-close/lid-open and long-sleep wake on hardware, wake duri
 
 - Slow connectivity uses `systemOrange` in the menu bar: `ProbeState.color` and `LampStyle` (case renamed `yellow` → `orange`) now share the value the panel swatch already used, and the dashboard swatch reads `current.color` instead of special-casing slow. Green (normal) and red (unreachable) are unchanged.
 - `docs/images/icon-states-zh.gif` and `-en.gif` were regenerated from `Resources/GenerateStateGIF.swift` with the amber value replaced by orange; both still have 79 frames (64,620 / 74,854 bytes). One frame was extracted and inspected to confirm the orange dot and the unchanged arc.
-- The modal alert in `checkProxy` was removed. Failures now only update the menu-bar lamp, tooltip, accessibility label and panel. The opt-in alert sound (default off) keeps its existing gate: 5 consecutive failures, once per incident, 30-minute minimum, rearm after 3 successes.
+- The modal alert in `checkProxy` remains removed. Failures update the menu-bar lamp, tooltip, accessibility label and panel. The opt-in failure sound (default off) previews when enabled and is gated at 2 consecutive failures, once per incident, 30-minute minimum, rearmed after 3 successes.
 
 Verified: `bash build.sh` compiles, signs, verifies and passes 11 self-test groups, including the new assertions that the slow lamp resolves to `.orange` and that the slow `ProbeState` colour equals `NSColor.systemOrange` while normal stays green.
 
@@ -144,3 +144,11 @@ Installer follow-up: `bash build.sh` now ad-hoc signs a copy of the bundle in `T
 - Bundled monochrome Codex and Clash assets with their source SVGs and separate license texts. Other proxy apps retain a shield; Clash uses compact Chinese and English labels.
 - Reproduced CoreSVG corruption of compressed arc parameters with AppKit, then expanded path parameters and visually verified the corrected AppKit raster. Installed SVG matches the corrected source.
 - Owner confirmed the final icon displays correctly. Automated live menu UI access remained unavailable.
+
+## 2026-11-18 — build 35 status transition and sound feedback
+
+- Build and existing self-tests pass for `1.0.0-rc.14` / build 35.
+- Added bounded 60 fps lamp transition frames: 0.36 s smooth color interpolation on state changes; color mode adds one 0.28 s red opacity pulse, while monochrome never flashes. Stable states do not schedule frames. Reduce Motion bypasses animation.
+- Added assertions for flash eligibility, easing midpoint, pulse midpoint, and the revised two-failure sound gate.
+- Enabling the sound preference now plays the same macOS alert sound immediately. Real failures trigger once after 2 consecutive ChatGPT probe failures; 3 successes rearm it and the 30-minute minimum interval remains.
+- Installed build 35 over build 34 with the installer backup preserved. In the live settings UI, toggled “故障提示音” off and back on; the switch returned to enabled and the immediate `NSSound.beep()` preview path executed, then the UI returned to the overview. Acoustic volume cannot be machine-observed and still depends on macOS alert volume. Live transition timing still requires owner visual verification against the current menu-bar background.

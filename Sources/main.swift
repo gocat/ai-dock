@@ -146,7 +146,7 @@ struct FailureReminder {
         }
         successes = 0
         failures += 1
-        guard failures >= 5, !notified, now.timeIntervalSince(lastAlert) >= 1800 else { return false }
+        guard failures >= 2, !notified, now.timeIntervalSince(lastAlert) >= 1800 else { return false }
         notified = true
         lastAlert = now
         return true
@@ -198,10 +198,35 @@ enum LampStyle: Equatable {
         }
     }
 }
+struct LampAnimationPlan {
+    static let transitionDuration: TimeInterval = 0.36
+    static let flashDuration: TimeInterval = 0.28
+    static let framesPerSecond = 60.0
+    static func shouldFlash(target: LampStyle, monochrome: Bool) -> Bool {
+        target == .red && !monochrome
+    }
+    static func eased(_ progress: CGFloat) -> CGFloat {
+        let p = min(1, max(0, progress))
+        return p * p * (3 - 2 * p)
+    }
+    static func flashAlpha(_ progress: CGFloat) -> CGFloat {
+        1 - 0.55 * sin(.pi * min(1, max(0, progress)))
+    }
+}
+func blendedColor(from: NSColor, to: NSColor, progress: CGFloat) -> NSColor {
+    let a = from.usingColorSpace(.deviceRGB) ?? from
+    let b = to.usingColorSpace(.deviceRGB) ?? to
+    let p = LampAnimationPlan.eased(progress)
+    return NSColor(deviceRed: a.redComponent + (b.redComponent - a.redComponent) * p,
+                   green: a.greenComponent + (b.greenComponent - a.greenComponent) * p,
+                   blue: a.blueComponent + (b.blueComponent - a.blueComponent) * p,
+                   alpha: a.alphaComponent + (b.alphaComponent - a.alphaComponent) * p)
+}
 func persistentProbeFailure(_ failures: [Bool]) -> Bool {
     failures.count >= 2 && failures.suffix(2).allSatisfy { $0 }
 }
-func statusIcon(remaining: Double?, state: ProbeState, monochrome: Bool = false, persistentFailure: Bool = false) -> NSImage {
+func statusIcon(remaining: Double?, state: ProbeState, monochrome: Bool = false, persistentFailure: Bool = false,
+                animatedLampColor: NSColor? = nil, animatedLampAlpha: CGFloat = 1) -> NSImage {
     let lamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentFailure)
     let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { _ in
         let ring = NSBezierPath()
@@ -218,10 +243,10 @@ func statusIcon(remaining: Double?, state: ProbeState, monochrome: Bool = false,
             arc.stroke()
         }
         let light = NSBezierPath(ovalIn: NSRect(x: 7, y: 7, width: 6, height: 6))
-        if lamp == .hollow {
+        if lamp == .hollow && animatedLampColor == nil {
             lamp.color.setStroke(); light.lineWidth = 1; light.stroke()
         } else {
-            lamp.color.setFill(); light.fill()
+            (animatedLampColor ?? lamp.color).withAlphaComponent(animatedLampAlpha).setFill(); light.fill()
             NSColor.labelColor.withAlphaComponent(0.3).setStroke(); light.lineWidth = 0.5; light.stroke()
         }
         return true
@@ -407,6 +432,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     var quota = [L("额度读取中…")], latency: Int?, checked = false, quotaBusy = false, probeBusy = false
     var googleLatency: Int?, googleChecked = false, googleBusy = false
     var recentFailures: [Bool] = []; var reminder = FailureReminder(); var launcherError: String?
+    private var displayedLamp: LampStyle?
+    private var lampAnimationGeneration = 0
+    private var lampAnimationRunning = false
     var monochrome: Bool { UserDefaults.standard.bool(forKey: "monochromeIcon") }
     var threshold: Int { let n = UserDefaults.standard.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -446,11 +474,59 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let weeklyText = weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
         let probeText = checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败") : L("ChatGPT HTTPS 探测尚未完成")
         button.title = ""
-        button.image = statusIcon(remaining: weeklyRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+        let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+        let previousLamp = displayedLamp
+        displayedLamp = targetLamp
+        if let previousLamp, previousLamp != targetLamp {
+            lampAnimationGeneration += 1
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                lampAnimationRunning = false
+                button.image = statusIcon(remaining: weeklyRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+            } else {
+                lampAnimationRunning = true
+                let generation = lampAnimationGeneration
+                animateStatusLamp(from: previousLamp, to: targetLamp, state: state, generation: generation)
+            }
+        } else if !lampAnimationRunning {
+            lampAnimationGeneration += 1
+            button.image = statusIcon(remaining: weeklyRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+        }
         button.imagePosition = .imageOnly
         let description = "\(weeklyText); \(probeText); \(probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
         button.toolTip = description
         button.setAccessibilityLabel(description)
+    }
+    private func animateStatusLamp(from: LampStyle, to: LampStyle, state: ProbeState, generation: Int) {
+        let transitionFrames = Int(LampAnimationPlan.transitionDuration * LampAnimationPlan.framesPerSecond)
+        let flash = LampAnimationPlan.shouldFlash(target: to, monochrome: monochrome)
+        let flashFrames = flash ? Int(LampAnimationPlan.flashDuration * LampAnimationPlan.framesPerSecond) : 0
+        let totalFrames = transitionFrames + flashFrames
+        let remaining = weeklyRemaining
+        let isMonochrome = monochrome
+        let persistentFailure = persistentProbeFailure(recentFailures)
+        for frame in 0...totalFrames {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(frame) / LampAnimationPlan.framesPerSecond) { [weak self] in
+                guard let self, self.lampAnimationGeneration == generation, let button = self.status?.button else { return }
+                if frame == totalFrames {
+                    self.lampAnimationRunning = false
+                    button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome, persistentFailure: persistentFailure)
+                    return
+                }
+                let transitionProgress = CGFloat(min(frame, transitionFrames)) / CGFloat(max(1, transitionFrames))
+                let color = blendedColor(from: from.color, to: to.color, progress: transitionProgress)
+                let alpha: CGFloat
+                if frame > transitionFrames {
+                    alpha = LampAnimationPlan.flashAlpha(CGFloat(frame - transitionFrames) / CGFloat(max(1, flashFrames)))
+                } else if from == .hollow {
+                    alpha = LampAnimationPlan.eased(transitionProgress)
+                } else {
+                    alpha = 1
+                }
+                button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
+                                          persistentFailure: persistentFailure, animatedLampColor: color,
+                                          animatedLampAlpha: alpha)
+            }
+        }
     }
     func finishPendingManualRefresh() {
         guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy else { return }
@@ -560,7 +636,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let loginStatus = SMAppService.mainApp.status
         toggleRow(T("开机启动", "Launch at login"),112,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
         toggleRow(L("单色菜单栏图标"),85,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(L("异常提示音"),58,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
+        toggleRow(T("故障提示音", "Failure alert sound"),58,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
         _ = text(L("超过多久算偏慢"),16,25,108)
         let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
@@ -713,7 +789,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
     @objc func setThreshold(_ sender: NSMenuItem) { UserDefaults.standard.set(sender.tag,forKey:"threshold");refreshMenu(forceSettings:true) }
     @objc func toggleMonochrome() { UserDefaults.standard.set(!monochrome, forKey: "monochromeIcon"); refreshMenu(forceSettings:true) }
-    @objc func toggleSound() { UserDefaults.standard.set(!UserDefaults.standard.bool(forKey:"sound"),forKey:"sound");refreshMenu(forceSettings:true) }
+    @objc func toggleSound() {
+        let enabled = !UserDefaults.standard.bool(forKey:"sound")
+        UserDefaults.standard.set(enabled, forKey:"sound")
+        if enabled { NSSound.beep() } // Immediate preview also confirms the Mac's alert volume.
+        refreshMenu(forceSettings:true)
+    }
     // Timers are silent while the Mac sleeps, so wake is the only hint that the
     // menu-bar reading is stale. Wi-Fi and VPN usually need a moment to come back,
     // so the refresh waits out a short grace period instead of probing immediately.
@@ -746,7 +827,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             self.refreshMenu()
             // Connectivity failures are reported by the menu-bar lamp and the panel
             // only. There is no modal alert; the optional sound stays opt-in and is
-            // still gated so a flapping link cannot beep on every probe.
+            // confirmed by a second failed probe, so a flapping link cannot beep
+            // on every transient miss.
             if self.reminder.record(reachable: value != nil) {
                 if UserDefaults.standard.bool(forKey:"sound") { NSSound.beep() }
             }
@@ -895,15 +977,15 @@ if CommandLine.arguments.contains("--self-test") {
     var reminder = FailureReminder()
     let testTime = Date(timeIntervalSince1970: 10000)
     for _ in 0..<20 { precondition(!reminder.record(reachable: true, now: testTime)) }
-    for _ in 0..<4 { precondition(!reminder.record(reachable: false, now: testTime)) }
+    precondition(!reminder.record(reachable: false, now: testTime))
     precondition(reminder.record(reachable: false, now: testTime))
     precondition(!reminder.record(reachable: false, now: testTime.addingTimeInterval(3600)))
     for _ in 0..<2 { precondition(!reminder.record(reachable: true, now: testTime)) }
-    for _ in 0..<5 { precondition(!reminder.record(reachable: false, now: testTime.addingTimeInterval(3600))) }
+    for _ in 0..<2 { precondition(!reminder.record(reachable: false, now: testTime.addingTimeInterval(3600))) }
     for _ in 0..<3 { precondition(!reminder.record(reachable: true, now: testTime)) }
-    for _ in 0..<5 { precondition(!reminder.record(reachable: false, now: testTime.addingTimeInterval(100))) }
+    for _ in 0..<2 { precondition(!reminder.record(reachable: false, now: testTime.addingTimeInterval(100))) }
     precondition(reminder.record(reachable: false, now: testTime.addingTimeInterval(1800)))
-    print("PASS: no modal failure alert; optional sound gated by five failures, one per incident, 30-minute cooldown")
+    print("PASS: no modal failure alert; optional sound gated by two failures, one per incident, 30-minute cooldown")
     precondition(Quota.weeklyRemaining(["rateLimits": ["secondary": w]]) == 0.81)
     precondition(Quota.weeklyRemaining([:]) == nil)
     precondition(Quota.weeklyRemaining(["rateLimits": ["primary": ["usedPercent": 20.0, "windowDurationMins": 300]]]) == nil)
@@ -935,6 +1017,11 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(LampStyle.resolve(state: .failed, monochrome: true, persistentFailure: false) == .red)
     precondition(LampStyle.resolve(state: .failed, monochrome: true, persistentFailure: true) == .red)
     precondition(LampStyle.resolve(state: .failed, monochrome: false, persistentFailure: false) == .red)
+    precondition(LampAnimationPlan.shouldFlash(target: .red, monochrome: false))
+    precondition(!LampAnimationPlan.shouldFlash(target: .red, monochrome: true))
+    precondition(!LampAnimationPlan.shouldFlash(target: .orange, monochrome: false))
+    precondition(abs(LampAnimationPlan.eased(0.5) - 0.5) < 0.0001)
+    precondition(abs(LampAnimationPlan.flashAlpha(0.5) - 0.45) < 0.0001)
     // Menu-bar slow must match the panel swatch: both are system orange, not yellow.
     precondition(LampStyle.resolve(state: .slow, monochrome: false, persistentFailure: false) == .orange)
     precondition(ProbeState.state(checked: true, latency: 3001, threshold: 3000) == .slow)
