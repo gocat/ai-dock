@@ -1252,7 +1252,13 @@ if CommandLine.arguments.contains("--self-test") {
     let dashboard=fixture.dashboardView(state:.normal)
     let gear=dashboard.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("设置") }!
     let back=settings.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("返回首页") }!
-    precondition(back.frame == gear.frame.offsetBy(dx:6,dy:56), "Back must share Settings hit target")
+    // The popover is top-anchored, so a taller Settings page keeps Back at the
+    // same on-screen position even though its frame y is larger.
+    let rootHeight = dashboard.frame.height + 56
+    let backTopGap = settings.frame.height - back.frame.maxY
+    let gearTopGap = rootHeight - (gear.frame.maxY + 56)
+    precondition(abs(backTopGap - gearTopGap) < 0.5, "Back must share the on-screen Settings hit target")
+    precondition(back.frame.minX == gear.frame.minX + 6, "Back must share the Settings horizontal inset")
     stage("quota timeout")
     let timedStart=ProcessInfo.processInfo.systemUptime
     let timed=fetchQuota(path:"/bin/sh",arguments:["-c", "trap '' TERM; while :; do read line || :; done"],timeout:0.3)
