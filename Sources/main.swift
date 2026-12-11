@@ -5,7 +5,7 @@ import ServiceManagement
 import SQLite3
 import UniformTypeIdentifiers
 
-// Semantic foreground stays legible in the popover's vibrant material.
+// Semantic foreground stays legible in the panel's vibrant material.
 // Secondary hierarchy comes from type size and weight, not a low-contrast gray.
 extension NSColor {
     static var aidockSecondary: NSColor { .labelColor }
@@ -130,8 +130,9 @@ struct CCSwitchUsageSnapshot {
         guard let lastUpdated = lastUpdated else { return false }
         return Date().timeIntervalSince(lastUpdated) > 24 * 3600
     }
-    static func costText(_ value: Double?) -> String {
-        guard let value = value, value.isFinite else { return "—" }
+    static func costText(_ usdValue: Double?) -> String {
+        guard let usdValue = usdValue, usdValue.isFinite else { return "—" }
+        let value = UsageCurrency.displayAmount(fromUSD: usdValue)
         let symbol = T("¥", "$")
         if value == 0 { return "\(symbol)0" }
         if value >= 1 { return String(format: "%@%.2f", symbol, value) }
@@ -152,6 +153,44 @@ struct CCSwitchUsageSnapshot {
     func budgetRemaining(_ budget: Double) -> Double? {
         guard budget > 0, let cost = weekSpend, cost.isFinite else { return nil }
         return max(0, min(1, (budget - cost) / budget))
+    }
+}
+enum UsageCurrency {
+    // Both usage databases store estimates in USD. Magpie's own UI converts
+    // those figures with the same cached rate it uses for its menu-bar totals.
+    private static let fallbackCNYRate = 6.688236
+    private static var cachedFileDate: Date?
+    private static var cachedCNYRate: Double?
+    static var testingRate: Double?
+
+    static var cnyRate: Double {
+        if let testingRate, testingRate.isFinite, testingRate > 0 { return testingRate }
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/magpie/fxrate.json")
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let cachedCNYRate, cachedFileDate == modified { return cachedCNYRate }
+        var rate = fallbackCNYRate
+        if let data = try? Data(contentsOf: url),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let value = object["rate"] as? Double,
+           value.isFinite, value > 0 {
+            rate = value
+        }
+        cachedFileDate = modified
+        cachedCNYRate = rate
+        return rate
+    }
+
+    static func displayAmount(fromUSD value: Double) -> Double {
+        L10n.english ? value : value * cnyRate
+    }
+
+    static func usdAmount(fromDisplay value: Double) -> Double {
+        L10n.english ? value : value / cnyRate
+    }
+
+    static func displayNumber(fromUSD value: Double, decimals: Int = 2) -> String {
+        String(format: "%.\(decimals)f", displayAmount(fromUSD: value))
     }
 }
 enum CCSwitchUsageStore {
@@ -481,8 +520,9 @@ func statusIcon(remaining: Double?, state: ProbeState, monochrome: Bool = false,
                 animatedLampColor: NSColor? = nil, animatedLampAlpha: CGFloat = 1) -> NSImage {
     let lamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentFailure)
     let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { _ in
+        let center = NSPoint(x: 10, y: 10)
         let ring = NSBezierPath()
-        ring.appendArc(withCenter: NSPoint(x: 10, y: 10), radius: 8, startAngle: 225, endAngle: -45, clockwise: true)
+        ring.appendArc(withCenter: center, radius: 8, startAngle: 225, endAngle: -45, clockwise: true)
         ring.lineWidth = 2; ring.lineCapStyle = .round
         NSColor.labelColor.withAlphaComponent(remaining == nil ? 0.5 : 0.2).setStroke()
         if remaining == nil { ring.setLineDash([1.5, 2], count: 2, phase: 0) }
@@ -490,11 +530,11 @@ func statusIcon(remaining: Double?, state: ProbeState, monochrome: Bool = false,
         if let remaining = remaining, remaining > 0 {
             NSColor.labelColor.withAlphaComponent(0.95).setStroke()
             let arc = NSBezierPath(); arc.lineWidth = 2; arc.lineCapStyle = .round
-            arc.appendArc(withCenter: NSPoint(x: 10, y: 10), radius: 8,
+            arc.appendArc(withCenter: center, radius: 8,
                           startAngle: 225, endAngle: 225 - CGFloat(min(1, remaining) * 270), clockwise: true)
             arc.stroke()
         }
-        let light = NSBezierPath(ovalIn: NSRect(x: 7, y: 7, width: 6, height: 6))
+        let light = NSBezierPath(ovalIn: NSRect(x: center.x - 3, y: center.y - 3, width: 6, height: 6))
         if lamp == .hollow && animatedLampColor == nil {
             lamp.color.setStroke(); light.lineWidth = 1; light.stroke()
         } else {
@@ -510,6 +550,355 @@ func probeLabel(_ name: String, checked: Bool, latency: Int?, threshold: Int) ->
     guard checked else { return "●  \(name)  — · \(L("检测中"))" }
     guard let latency = latency else { return "●  \(name)  — · \(L("未连通"))" }
     return "●  \(name)  \(latency) ms · \(latency > threshold ? L("偏慢") : L("正常"))"
+}
+func frameKeepingTopEdge(_ frame: NSRect, topEdge: CGFloat) -> NSRect {
+    var aligned = frame
+    aligned.origin.y = topEdge - aligned.height
+    return aligned
+}
+func vibrantPanelAppearance(matching appearance: NSAppearance) -> NSAppearance {
+    let name = appearance.bestMatch(from: [.darkAqua, .aqua])
+    return NSAppearance(named: name == .darkAqua ? .vibrantDark : .vibrantLight)
+        ?? appearance
+}
+func baseAquaAppearance(matching appearance: NSAppearance) -> NSAppearance {
+    let name = appearance.bestMatch(from: [.darkAqua, .aqua]) ?? .aqua
+    return NSAppearance(named: name) ?? appearance
+}
+func usageCardFillColor(for appearance: NSAppearance) -> NSColor {
+    let base = baseAquaAppearance(matching: appearance)
+    let isDark = base.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    var resolved = NSColor.white.withAlphaComponent(isDark ? 0.07 : 0.2)
+    base.performAsCurrentDrawingAppearance {
+        let color = isDark ? NSColor.labelColor : NSColor.controlBackgroundColor
+        let component = color.usingColorSpace(.deviceRGB) ?? color
+        resolved = component.withAlphaComponent(isDark ? 0.07 : 0.2)
+    }
+    return resolved
+}
+func usageCardBorderColor(for appearance: NSAppearance) -> NSColor {
+    var resolved = NSColor.separatorColor
+    baseAquaAppearance(matching: appearance).performAsCurrentDrawingAppearance {
+        resolved = NSColor.separatorColor.usingColorSpace(.deviceRGB)
+            ?? NSColor.separatorColor
+    }
+    return resolved
+}
+func usageTrackFillColor(for appearance: NSAppearance) -> NSColor {
+    var resolved = NSColor.quaternaryLabelColor
+    baseAquaAppearance(matching: appearance).performAsCurrentDrawingAppearance {
+        resolved = NSColor.quaternaryLabelColor.usingColorSpace(.deviceRGB)
+            ?? NSColor.quaternaryLabelColor
+    }
+    return resolved
+}
+func statusButtonScreenFrame(_ statusButton: NSStatusBarButton) -> NSRect? {
+    guard let window = statusButton.window else { return nil }
+    let frameInWindow = statusButton.convert(statusButton.bounds, to: nil)
+    let frame = window.convertToScreen(frameInWindow)
+    guard frame.width > 0, frame.height > 0 else { return nil }
+    return frame
+}
+func centeredFrame(around target: NSRect, size: NSSize) -> NSRect {
+    NSRect(
+        x: target.midX - size.width / 2,
+        y: target.midY - size.height / 2,
+        width: size.width,
+        height: size.height
+    )
+}
+final class PanelBackgroundView: NSVisualEffectView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material = .hudWindow
+        blendingMode = .behindWindow
+        state = .active
+        isEmphasized = false
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+}
+final class PanelChromeView: NSView {
+    static let cornerRadius: CGFloat = 18
+
+    let materialView = PanelBackgroundView(frame: .zero)
+    let contentHost = NSView(frame: .zero)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        addSubview(materialView)
+        addSubview(contentHost)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+    func setContentSize(_ size: NSSize) {
+        setFrameSize(size)
+        materialView.frame = NSRect(origin: .zero, size: size)
+        contentHost.frame = NSRect(origin: .zero, size: size)
+        materialView.maskImage = panelMaskImage(bodySize: size)
+    }
+
+    private func panelMaskImage(bodySize: NSSize) -> NSImage {
+        return NSImage(size: bodySize, flipped: false) { _ in
+            NSColor.black.setFill()
+            let body = NSRect(origin: .zero, size: bodySize)
+            NSBezierPath(roundedRect: body, xRadius: Self.cornerRadius, yRadius: Self.cornerRadius).fill()
+            return true
+        }
+    }
+}
+final class UsageCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsDisplay = true
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
+        usageCardFillColor(for: effectiveAppearance).setFill()
+        path.fill()
+        usageCardBorderColor(for: effectiveAppearance).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+    }
+}
+final class UsageTrackBackgroundView: NSView {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        usageTrackFillColor(for: effectiveAppearance).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+final class HoverButton: NSButton {
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHovering = false
+
+    override func updateTrackingAreas() {
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let trackingArea = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(trackingArea)
+        hoverTrackingArea = trackingArea
+        super.updateTrackingAreas()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHovering(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovering(false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    private func setHovering(_ hovering: Bool) {
+        guard isHovering != hovering else { return }
+        isHovering = hovering
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        usageCardFillColor(for: effectiveAppearance).setFill()
+        path.fill()
+        if isHovering {
+            NSColor.labelColor.withAlphaComponent(0.16).setFill()
+            path.fill()
+        }
+        usageCardBorderColor(for: effectiveAppearance).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        cell?.drawInterior(withFrame: bounds, in: self)
+    }
+}
+final class StatusSelectionFillView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.14).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+final class StatusSelectionWindow: NSPanel {
+    static let selectionSize = NSSize(width: 36, height: 24)
+    private let fillView = StatusSelectionFillView(
+        frame: NSRect(origin: .zero, size: StatusSelectionWindow.selectionSize)
+    )
+
+    init() {
+        super.init(
+            contentRect: NSRect(origin: .zero, size: Self.selectionSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        level = .statusBar + 1
+        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        ignoresMouseEvents = true
+        isReleasedWhenClosed = false
+        contentView = fillView
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func show(around statusButton: NSStatusBarButton) {
+        guard let buttonFrame = statusButtonScreenFrame(statusButton) else { hide(); return }
+        let frame = centeredFrame(around: buttonFrame, size: Self.selectionSize)
+        appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
+        setFrame(frame, display: false)
+        fillView.needsDisplay = true
+        orderFrontRegardless()
+    }
+
+    func hide() {
+        orderOut(nil)
+    }
+}
+final class StatusPanelWindow: NSPanel {
+    var cancelAction: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+    override func cancelOperation(_ sender: Any?) { cancelAction?() }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { cancelAction?(); return }
+        super.keyDown(with: event)
+    }
+}
+final class StatusPanel: NSObject, NSWindowDelegate {
+    private static let menuBarGap: CGFloat = 9
+    private static let iconLeftInset: CGFloat = 27
+
+    let window: StatusPanelWindow
+    private let chrome = PanelChromeView()
+    var contentViewController: NSViewController?
+    var onClose: (() -> Void)?
+    var anchorX: CGFloat?
+    private var storedContentSize = NSSize(width: 320, height: 292)
+    private var lastDismissedAt = Date.distantPast
+
+    var isShown: Bool { window.isVisible }
+    var wasDismissedRecently: Bool { Date().timeIntervalSince(lastDismissedAt) < 0.2 }
+    var contentSize: NSSize {
+        get { storedContentSize }
+        set {
+            storedContentSize = newValue
+            let previousTop = window.frame.maxY
+            installContentIfNeeded()
+            chrome.setContentSize(newValue)
+            window.setContentSize(chrome.frame.size)
+            if isShown {
+                window.setFrameOrigin(frameKeepingTopEdge(window.frame, topEdge: previousTop).origin)
+            }
+        }
+    }
+
+    override init() {
+        window = StatusPanelWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 320, height: 292)),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        super.init()
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = .statusBar
+        window.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        window.animationBehavior = .none
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.contentView = chrome
+        chrome.setContentSize(storedContentSize)
+        window.setContentSize(chrome.frame.size)
+        window.cancelAction = { [weak self] in self?.performClose(nil) }
+    }
+
+    func show(relativeTo _: NSRect, of positioningView: NSView, preferredEdge _: NSRectEdge) {
+        guard contentViewController?.view != nil else { return }
+        installContentIfNeeded()
+        chrome.setContentSize(storedContentSize)
+        window.setContentSize(chrome.frame.size)
+
+        if let button = positioningView as? NSStatusBarButton,
+           let buttonFrame = statusButtonScreenFrame(button) {
+            window.appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
+            anchorX = buttonFrame.midX
+        } else {
+            window.appearance = nil
+            let accessibilityAnchor = positioningView.accessibilityFrame()
+            if accessibilityAnchor.width > 0, accessibilityAnchor.height > 0 {
+                anchorX = accessibilityAnchor.midX
+            } else {
+                let mouse = NSEvent.mouseLocation
+                if let mouseScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }),
+                   mouse.y >= mouseScreen.visibleFrame.maxY - 12 {
+                    anchorX = mouse.x
+                }
+            }
+        }
+        guard let resolvedAnchorX = anchorX else { return }
+        let targetScreen = NSScreen.screens.first {
+            $0.frame.contains(NSPoint(x: resolvedAnchorX, y: $0.visibleFrame.maxY))
+        } ?? NSScreen.main
+        let visible = targetScreen?.visibleFrame ?? .zero
+        let width = storedContentSize.width
+        let height = chrome.frame.height
+        let minX = visible.minX + 8
+        let maxX = visible.maxX - width - 8
+        let preferredX = resolvedAnchorX - Self.iconLeftInset
+        let fallbackX = resolvedAnchorX - width + Self.iconLeftInset
+        let x = preferredX <= maxX
+            ? max(preferredX, minX)
+            : fallbackX >= minX ? fallbackX : min(max(preferredX, minX), maxX)
+        let frame = NSRect(x: x, y: visible.maxY - Self.menuBarGap - height, width: width, height: height)
+        window.setFrame(frame, display: false)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func installContentIfNeeded() {
+        guard let contentView = contentViewController?.view else { return }
+        contentView.setFrameSize(storedContentSize)
+        if contentView.superview !== chrome.contentHost {
+            contentView.removeFromSuperview()
+            chrome.contentHost.addSubview(contentView)
+        }
+    }
+
+    func performClose(_ sender: Any?) {
+        guard window.isVisible else { return }
+        lastDismissedAt = Date()
+        window.orderOut(nil)
+        onClose?()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard window.isVisible else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window.isVisible, !self.window.isKeyWindow else { return }
+            self.performClose(nil)
+        }
+    }
 }
 final class RefreshGlyphButton: NSButton {
     enum Phase { case idle, running, success, failure }
@@ -767,23 +1156,33 @@ struct RefreshCoalescer {
         return true
     }
 }
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     enum UsageCardKind {
         case codex, ccSwitch, magpie
     }
     var status: NSStatusItem!; var timer: Timer?
+    let statusSelection = StatusSelectionWindow()
     // Test instrumentation: how many popover view builds actually happened.
     var panelBuildCount = 0
     var wakeCoalescer = RefreshCoalescer(minimumInterval: 10)
-    let popover = NSPopover()
     let popoverContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 292))
+    lazy var popover: StatusPanel = {
+        let panel = StatusPanel()
+        panel.onClose = { [weak self] in
+            self?.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        }
+        return panel
+    }()
     var manualRefresh = false
     var refreshFinished: Date?
     var refreshHadFailure = false
     var settingsOpen = false
     var loginError: String?
     let refreshGlyph = RefreshGlyphButton(frame:NSRect(x:0,y:0,width:32,height:32))
-    var snapshot = QuotaSnapshot(lines: [L("额度读取中…")]); var weeklyRemaining: Double?; var appearanceObserver: NSKeyValueObservation?
+    var snapshot = QuotaSnapshot(lines: [L("额度读取中…")]); var weeklyRemaining: Double?
+    private var appearanceObserver: NSKeyValueObservation?
+    private var applicationAppearanceObserver: NSKeyValueObservation?
+    private var synchronizedPanelAppearance: NSAppearance.Name?
     var quota = [L("额度读取中…")], latency: Int?, checked = false, quotaBusy = false, probeBusy = false
     var usage = CCSwitchUsageSnapshot(); var usageBusy = false
     var magpieUsage = MagpieUsageSnapshot(); var magpieUsageBusy = false
@@ -794,6 +1193,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     var proxyRunningOverride: Bool?
     private weak var budgetField: NSTextField?
     private var settingsClickMonitor: Any?
+    private var statusMouseMonitors: [Any] = []
     private var ccSwitchProcessSource: DispatchSourceProcess?
     private var ccSwitchProcessID: pid_t?
     private var magpieProcessSource: DispatchSourceProcess?
@@ -803,13 +1203,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     private var displayedLamp: LampStyle?
     private var lampAnimationGeneration = 0
     private var lampAnimationRunning = false
-    var monochrome: Bool { UserDefaults.standard.bool(forKey: "monochromeIcon") }
-    var threshold: Int { let n = UserDefaults.standard.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
+    private var lastExpandedBeginAt = Date.distantPast
+    var monochrome: Bool { AppPreferences.store.bool(forKey: "monochromeIcon") }
+    var threshold: Int { let n = AppPreferences.store.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
     var codexRunning: Bool { codexRunningOverride ?? CodexApp.isRunning() }
     var proxyRunning: Bool { proxyRunningOverride ?? ProxyAppChoice.isRunning() }
     var showCCSwitchUsage: Bool { ccSwitchUsageVisibilityOverride ?? CCSwitchApp.isRunning() }
     var showMagpieUsage: Bool { magpieUsageVisibilityOverride ?? MagpieApp.isRunning() }
-    var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
+    var deepseekWeeklyBudget: Double { AppPreferences.store.double(forKey: "deepseekWeeklyBudget") }
     var codexCoveredByUsageSource: Bool {
         (showCCSwitchUsage && usage.coversCodex) || (showMagpieUsage && magpieUsage.coversCodex)
     }
@@ -863,20 +1264,22 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             NSApp.terminate(nil)
             return
         }
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        status = NSStatusBar.system.statusItem(withLength: 20)
         appearanceObserver = status.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
-            self?.refreshMenu(forceSettings:true)
+            self?.synchronizePanelAppearance(rebuildContent: true)
         }
+        applicationAppearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            self?.synchronizePanelAppearance(rebuildContent: true)
+        }
+        status.button?.isBordered = false
         status.button?.target = self
         status.button?.action = #selector(togglePanel)
-        popover.behavior = .transient
-        popover.delegate = self
+        status.button?.sendAction(on: [.leftMouseUp])
         let controller = NSViewController()
         controller.view = popoverContainer
         popover.contentViewController = controller
         popover.contentSize = popoverContainer.frame.size
         refreshMenu(); refresh()
-        DispatchQueue.main.async { if !self.popover.isShown { self.togglePanel() } }
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
         // Let the system coalesce the periodic wake-ups instead of pinning them.
         timer?.tolerance = 3
@@ -891,10 +1294,30 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         trackRunningUsageApps()
         installSettingsClickMonitor()
+        installStatusClickMonitors()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePanel() }
         return true
+    }
+    func setStatusItemHighlighted(_ highlighted: Bool) {
+        guard highlighted, let button = status?.button else {
+            statusSelection.hide()
+            return
+        }
+        statusSelection.show(around: button)
+    }
+    private func synchronizePanelAppearance(rebuildContent: Bool) {
+        guard let button = status?.button else { return }
+        let appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
+        statusSelection.appearance = appearance
+        popover.window.appearance = appearance
+        if statusSelection.isVisible { statusSelection.show(around: button) }
+        guard synchronizedPanelAppearance != appearance.name else { return }
+        synchronizedPanelAppearance = appearance.name
+        if rebuildContent, popover.isShown || settingsOpen {
+            refreshMenu(forceSettings: settingsOpen, forcePanel: true)
+        }
     }
     func item(_ title: String, _ action: Selector? = nil) -> NSMenuItem { let i = NSMenuItem(title:title,action:action,keyEquivalent:"");i.target=self;return i }
     func updateStatusItem(state: ProbeState) {
@@ -911,7 +1334,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             lampAnimationGeneration += 1
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 lampAnimationRunning = false
-                button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+                button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
+                                          persistentFailure: persistentProbeFailure(recentFailures))
             } else {
                 lampAnimationRunning = true
                 let generation = lampAnimationGeneration
@@ -919,7 +1343,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
         } else if !lampAnimationRunning {
             lampAnimationGeneration += 1
-            button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+            button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
+                                      persistentFailure: persistentProbeFailure(recentFailures))
         }
         button.imagePosition = .imageOnly
         let googleText = probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)
@@ -942,7 +1367,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                 guard let self, self.lampAnimationGeneration == generation, let button = self.status?.button else { return }
                 if frame == totalFrames {
                     self.lampAnimationRunning = false
-                    button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome, persistentFailure: persistentFailure)
+                    button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
+                                              persistentFailure: persistentFailure)
                     return
                 }
                 let transitionProgress = CGFloat(min(frame, transitionFrames)) / CGFloat(max(1, transitionFrames))
@@ -978,58 +1404,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
     func setPopoverContentSize(_ size: NSSize) {
         guard popoverContainer.frame.size != size else { return }
+        let window = popoverContainer.window
+        let previousTopEdge = window?.frame.maxY
         popoverContainer.setFrameSize(size)
         popover.contentSize = size
+        if let window, let previousTopEdge {
+            let frame = window.frame
+            if abs(frame.maxY - previousTopEdge) > 0.5 {
+                window.setFrameOrigin(frameKeepingTopEdge(frame, topEdge: previousTopEdge).origin)
+            }
+        }
     }
     func installPopoverContent(_ view: NSView, size: NSSize) {
-        let oldSize = popoverContainer.frame.size
         let oldViews = popoverContainer.subviews
-        let window = popoverContainer.window
-        let oldWindowFrame = window?.frame
-        let shouldAnimate = popover.isShown && oldSize != size
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard shouldAnimate else {
+        let oldSize = popoverContainer.frame.size
+        let shouldReplaceInPlace = popover.isShown && oldSize != size && !oldViews.isEmpty
+        guard shouldReplaceInPlace else {
+            view.frame = NSRect(origin: .zero, size: size)
+            view.alphaValue = 1
+            popoverContainer.addSubview(view)
             setPopoverContentSize(size)
             oldViews.forEach { $0.removeFromSuperview() }
-            view.frame = NSRect(origin: .zero, size: size)
-            popoverContainer.addSubview(view)
             return
         }
 
-        // Keep the window's top edge fixed while growing or shrinking. The old
-        // content remains top-aligned above the new page and crossfades out.
-        view.alphaValue = 0
+        oldViews.forEach { $0.removeFromSuperview() }
+
+        // Match Magpie's status panel: one persistent native window, one
+        // persistent material host, and an in-place page replacement. The
+        // top stays fixed while the bottom edge follows the new page height.
         view.frame = NSRect(origin: .zero, size: size)
-        if let firstOld = oldViews.first {
-            popoverContainer.addSubview(view, positioned: .below, relativeTo: firstOld)
-        } else {
-            popoverContainer.addSubview(view)
-        }
+        view.layoutSubtreeIfNeeded()
+        popoverContainer.addSubview(view)
         setPopoverContentSize(size)
-        let targetWindowFrame = window?.frame
-        for oldView in oldViews {
-            oldView.setFrameOrigin(NSPoint(x: 0, y: size.height - oldSize.height))
-        }
-        var animations = {
-            self.popoverContainer.subviews.filter { $0 !== view }.forEach { $0.animator().alphaValue = 0 }
-            view.animator().alphaValue = 1
-        }
-        if let window, let oldWindowFrame, let targetWindowFrame, oldWindowFrame != targetWindowFrame {
-            window.setFrame(oldWindowFrame, display: false)
-            animations = {
-                self.popoverContainer.subviews.filter { $0 !== view }.forEach { $0.animator().alphaValue = 0 }
-                view.animator().alphaValue = 1
-                window.animator().setFrame(targetWindowFrame, display: true)
-            }
-        }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.18
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            animations()
-        } completionHandler: {
-            oldViews.forEach { $0.removeFromSuperview() }
-            view.alphaValue = 1
-        }
+        popoverContainer.window?.displayIfNeeded()
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
         let state = proxyRunning
@@ -1038,7 +1446,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         updateStatusItem(state: state)
         finishPendingManualRefresh()
         refreshGlyph.update(manualRefresh ? .running : refreshFinished != nil ? (refreshHadFailure ? .failure : .success) : .idle)
-        // A closed popover is not visible: only the menu-bar item has to stay
+        // A closed panel is not visible: only the menu-bar item has to stay
         // current. Rebuilding its view tree on every 30 s result was pure churn.
         guard forcePanel || popover.isShown || settingsOpen else { return }
         if settingsOpen {
@@ -1059,32 +1467,58 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let launchers = launcherView()
         let hasLaunchers = !launchers.subviews.isEmpty
         let launcherHeight = launchers.frame.height
-        let rootSize = NSSize(width: 320, height: dashboard.frame.height + (hasLaunchers ? launcherHeight + 4 : 0))
+        let launcherTop = launcherHeight + 4
+        let dashboardBottom = !hasLaunchers ? 0
+            : proxyRunning ? launcherTop
+            : launcherTop + 8
+        let rootSize = NSSize(width: 320, height: dashboard.frame.height + dashboardBottom)
         let root = NSView(frame: NSRect(origin: .zero, size: rootSize))
-        dashboard.setFrameOrigin(NSPoint(x: 6, y: hasLaunchers ? launcherHeight + 4 : 0))
+        root.identifier = NSUserInterfaceItemIdentifier("overview-root")
+        dashboard.identifier = NSUserInterfaceItemIdentifier("dashboard")
+        dashboard.setFrameOrigin(NSPoint(x: 6, y: dashboardBottom))
         root.addSubview(dashboard)
         if hasLaunchers {
-            let line = NSBox(frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1))
-            line.boxType = .separator
-            root.addSubview(line)
+            if proxyRunning {
+                let line = NSBox(frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1))
+                line.identifier = NSUserInterfaceItemIdentifier("launcher-separator")
+                line.boxType = .separator
+                root.addSubview(line)
+            }
             launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
+            launchers.identifier = NSUserInterfaceItemIdentifier("launchers")
             root.addSubview(launchers)
         }
         installPopoverContent(root, size: rootSize)
     }
     @objc func togglePanel() {
-        if popover.isShown { popover.performClose(nil); return }
+        if popover.isShown || popover.wasDismissedRecently {
+            popover.performClose(nil)
+            return
+        }
         settingsOpen = false
-        // The popover is still closed at this point, so ask for the build explicitly.
-        refreshMenu(forcePanel: true)
+        let needsImmediateContent = popoverContainer.subviews.isEmpty
+            || popoverContainer.subviews.contains {
+                $0.identifier == NSUserInterfaceItemIdentifier("settings")
+            }
+        if needsImmediateContent {
+            refreshMenu(forcePanel: true)
+        }
         if let button = status.button {
+            setStatusItemHighlighted(true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            // Show the cached page immediately. Rebuilding running-app state and
+            // usage cards now happens after the window is already on screen.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self, self.popover.isShown, !self.settingsOpen else { return }
+                self.refreshMenu(forcePanel: true)
+            }
         }
     }
     func popoverDidClose(_ notification: Notification) {
         popoverContainer.window?.makeFirstResponder(nil)
         settingsOpen = false
+        setStatusItemHighlighted(false)
     }
     @objc func openSettings(_ sender: NSButton) { settingsOpen = true; refreshMenu() }
     @objc func closeSettings() {
@@ -1095,19 +1529,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     @objc func setThresholdChoice(_ sender: NSSegmentedControl) {
         let choices = [1000,2000,3000,5000]
         guard choices.indices.contains(sender.selectedSegment) else { return }
-        UserDefaults.standard.set(choices[sender.selectedSegment],forKey:"threshold")
+        AppPreferences.store.set(choices[sender.selectedSegment],forKey:"threshold")
         refreshMenu(forceSettings:true)
     }
     @objc func setLanguage(_ sender: NSPopUpButton) {
         let values = ["system", "zh-Hans", "en"]
         guard values.indices.contains(sender.indexOfSelectedItem) else { return }
-        UserDefaults.standard.set(values[sender.indexOfSelectedItem], forKey: "language")
+        AppPreferences.store.set(values[sender.indexOfSelectedItem], forKey: "language")
         refreshMenu(forceSettings:true)
     }
     @objc func setWeeklyBudget(_ sender: NSTextField) {
-        let value = CCSwitchUsageSnapshot.parseBudget(sender.stringValue)
-        UserDefaults.standard.set(value ?? 0, forKey: "deepseekWeeklyBudget")
-        if let value = value, value > 0 { sender.stringValue = String(format: "%.2f", value) }
+        let text = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            sender.stringValue = deepseekWeeklyBudget > 0
+                ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
+                : ""
+            updateStatusItem(state: ProbeState.state(checked: checked, latency: latency, threshold: threshold))
+            return
+        }
+        guard let displayValue = CCSwitchUsageSnapshot.parseBudget(text) else {
+            sender.stringValue = deepseekWeeklyBudget > 0
+                ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
+                : ""
+            NSSound.beep()
+            return
+        }
+        let usdValue = UsageCurrency.usdAmount(fromDisplay: displayValue)
+        AppPreferences.store.set(usdValue, forKey: "deepseekWeeklyBudget")
+        if usdValue > 0 {
+            sender.stringValue = UsageCurrency.displayNumber(fromUSD: usdValue)
+        }
         else { sender.stringValue = "" }
         updateStatusItem(state: ProbeState.state(checked: checked, latency: latency, threshold: threshold))
     }
@@ -1137,7 +1588,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let language = NSPopUpButton(frame:NSRect(x:16,y:167,width:136,height:22),pullsDown:false)
         language.controlSize = .small
         language.addItems(withTitles:[L("跟随系统"), "简体中文", "English"])
-        language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:UserDefaults.standard.string(forKey:"language") ?? "system") ?? 0)
+        language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:AppPreferences.store.string(forKey:"language") ?? "system") ?? 0)
         language.target=self;language.action = #selector(setLanguage(_:))
         language.setAccessibilityLabel(L("语言"));language.toolTip=L("语言")
         view.addSubview(language)
@@ -1152,7 +1603,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let loginStatus = SMAppService.mainApp.status
         toggleRow(T("开机启动", "Launch at login"),142,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
         toggleRow(L("单色菜单栏图标"),117,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(T("故障提示音", "Failure alert sound"),92,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
+        toggleRow(T("故障提示音", "Failure alert sound"),92,AppPreferences.store.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
         _ = text(L("超过多久算偏慢"),16,57,108)
         let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
@@ -1174,7 +1625,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         budget.alignment = .right
         budget.focusRingType = .none
         budget.placeholderString = T("未设置", "Not set")
-        budget.stringValue = deepseekWeeklyBudget > 0 ? String(format:"%.2f", deepseekWeeklyBudget) : ""
+        budget.stringValue = deepseekWeeklyBudget > 0
+            ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
+            : ""
         budget.target=self;budget.action = #selector(setWeeklyBudget(_:))
         budget.cell?.sendsActionOnEndEditing = true
         budget.toolTip=T("所有活跃用量来源共用此预算；合计花费达到该金额后圆环显示为 0，每周一 00:00 重置", "All active usage sources share this budget; the ring reaches zero when combined spend meets it, resetting Monday 00:00")
@@ -1263,10 +1716,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
     private func addCodexCard(to view: NSView, y: CGFloat,
                               label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        let quotaCard=NSView(frame:NSRect(x:6,y:y,width:296,height:66))
+        let quotaCard=UsageCardView(frame:NSRect(x:6,y:y,width:296,height:66))
         quotaCard.identifier = NSUserInterfaceItemIdentifier("codex-quota-card")
-        quotaCard.wantsLayer=true;quotaCard.layer?.cornerRadius=10
-        quotaCard.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
         view.addSubview(quotaCard)
         let quotaTitleColor: NSColor = weeklyRemaining == nil ? .secondaryLabelColor : .labelColor
         _ = label("Codex", 16, y + 34, 180, 13, quotaTitleColor, .semibold)
@@ -1274,11 +1725,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         percentage.alignment = .right
         percentage.setAccessibilityLabel(weeklyRemaining.map { T("Codex 本周剩余额度 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 本周额度不可用"))
         let trackY = y + 31
-        let track = NSView(frame:NSRect(x:18,y:trackY,width:272,height:6))
-        track.wantsLayer = true
-        track.layer?.cornerRadius = 3
-        track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-        track.layer?.masksToBounds = true
+        let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:trackY,width:272,height:6))
         track.toolTip = L("Codex 本周剩余额度；不是已用额度")
         if let remaining = weeklyRemaining {
             let fill = NSView(frame:NSRect(x:0,y:0,width:272 * min(1,max(0,remaining)),height:6))
@@ -1300,10 +1747,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         detail.setAccessibilityLabel(details.joined(separator:"；"))
     }
     private func addSourceCard(to view: NSView, identifier: String, y: CGFloat) {
-        let card = NSView(frame:NSRect(x:6,y:y,width:296,height:66))
+        let card = UsageCardView(frame:NSRect(x:6,y:y,width:296,height:66))
         card.identifier = NSUserInterfaceItemIdentifier(identifier)
-        card.wantsLayer=true;card.layer?.cornerRadius=10
-        card.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
         view.addSubview(card)
     }
     private func addCCSwitchUsageCard(to view: NSView, y: CGFloat,
@@ -1322,11 +1767,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         value.alignment = .right
         if let remaining = remaining {
             value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))", "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = NSView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.wantsLayer = true
-            track.layer?.cornerRadius = 3
-            track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-            track.layer?.masksToBounds = true
+            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
             track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
             let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
             fill.wantsLayer = true
@@ -1391,11 +1832,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             value.stringValue = "\(Int((remaining * 100).rounded()))%"
             value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))",
                                           "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = NSView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.wantsLayer = true
-            track.layer?.cornerRadius = 3
-            track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-            track.layer?.masksToBounds = true
+            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
             track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
             let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
             fill.wantsLayer = true
@@ -1469,7 +1906,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let gap: CGFloat = entries.count == 3 ? 6 : 8
         let compact = entries.count >= 3
         for (index, entry) in entries.enumerated() {
-            let button = NSButton(title: entry.title, target: self, action: entry.action)
+            let button = HoverButton(title: entry.title, target: self, action: entry.action)
             button.bezelStyle = .push
             if compact { button.controlSize = .large }
             else if #available(macOS 26.0, *) { button.controlSize = .extraLarge }
@@ -1507,11 +1944,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
         return view
     }
-    @objc func setThreshold(_ sender: NSMenuItem) { UserDefaults.standard.set(sender.tag,forKey:"threshold");refreshMenu(forceSettings:true) }
-    @objc func toggleMonochrome() { UserDefaults.standard.set(!monochrome, forKey: "monochromeIcon"); refreshMenu(forceSettings:true) }
+    @objc func setThreshold(_ sender: NSMenuItem) { AppPreferences.store.set(sender.tag,forKey:"threshold");refreshMenu(forceSettings:true) }
+    @objc func toggleMonochrome() { AppPreferences.store.set(!monochrome, forKey: "monochromeIcon"); refreshMenu(forceSettings:true) }
     @objc func toggleSound() {
-        let enabled = !UserDefaults.standard.bool(forKey:"sound")
-        UserDefaults.standard.set(enabled, forKey:"sound")
+        let enabled = !AppPreferences.store.bool(forKey:"sound")
+        AppPreferences.store.set(enabled, forKey:"sound")
         if enabled { NSSound.beep() } // Immediate preview also confirms the Mac's alert volume.
         refreshMenu(forceSettings:true)
     }
@@ -1556,6 +1993,30 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
             event.window?.makeFirstResponder(nil)
             return event
+        }
+    }
+    private func installStatusClickMonitors() {
+        guard statusMouseMonitors.isEmpty else { return }
+        let handler: (NSEvent) -> Void = { [weak self] _ in
+            guard let self, self.popover.isShown else { return }
+            let point = NSEvent.mouseLocation
+            let statusFrame = self.status?.button.flatMap(statusButtonScreenFrame)
+            let clickedStatus = statusFrame?.insetBy(dx: -2, dy: -2).contains(point) == true
+            if clickedStatus || !self.popover.window.frame.contains(point) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.popover.isShown else { return }
+                    self.popover.performClose(nil)
+                }
+            }
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { event in
+            handler(event)
+            return event
+        }) {
+            statusMouseMonitors.append(local)
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: handler) {
+            statusMouseMonitors.append(global)
         }
     }
     private func trackRunningUsageApps() {
@@ -1657,7 +2118,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             // confirmed by a second failed probe, so a flapping link cannot beep
             // on every transient miss.
             if self.reminder.record(reachable: value != nil) {
-                if UserDefaults.standard.bool(forKey:"sound") { NSSound.beep() }
+                if AppPreferences.store.bool(forKey:"sound") { NSSound.beep() }
             }
             self.refreshMenu()
         } }
@@ -1698,7 +2159,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             do {
                 guard ProxyAppChoice.valid(url) else { throw CocoaError(.fileReadUnsupportedScheme) }
                 let data=try url.bookmarkData(options:[],includingResourceValuesForKeys:nil,relativeTo:nil)
-                UserDefaults.standard.set(data,forKey:ProxyAppChoice.key)
+                AppPreferences.store.set(data,forKey:ProxyAppChoice.key)
             } catch { showLauncherError(T("无法使用这个应用，请重新选择。", "Cannot use this app. Please choose another.")) }
         }
         togglePanel();settingsOpen=true;refreshMenu()
@@ -1758,10 +2219,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
 }
 if CommandLine.arguments.contains("--self-test") {
     L10n.override = "zh-Hans"
+    UsageCurrency.testingRate = 6.7
     let _ = NSApplication.shared
+    let panelBackground = PanelBackgroundView(frame: .zero)
+    precondition(panelBackground.material == .hudWindow)
+    precondition(!panelBackground.isEmphasized)
+    precondition(panelBackground.appearance == nil,
+                 "Panel material must follow the active menu-bar appearance")
+    precondition(vibrantPanelAppearance(matching: NSAppearance(named: .darkAqua)!).name == .vibrantDark)
+    precondition(vibrantPanelAppearance(matching: NSAppearance(named: .aqua)!).name == .vibrantLight)
+    let selectionFrame = centeredFrame(
+        around: NSRect(x: 975, y: 958, width: 22, height: 24),
+        size: StatusSelectionWindow.selectionSize
+    )
+    precondition(selectionFrame == NSRect(x: 968, y: 958, width: 36, height: 24),
+                 "Status selection must stay centered on the actual status item")
     let fixture = App()
-    let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
-    UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    AppPreferences.resetTestStore()
+    let savedBudget = AppPreferences.store.object(forKey: "deepseekWeeklyBudget")
+    AppPreferences.store.set(0.0, forKey: "deepseekWeeklyBudget")
     fixture.magpieUsageVisibilityOverride = false
     fixture.codexRunningOverride = true
     fixture.proxyRunningOverride = true
@@ -1784,6 +2260,23 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(initialBudgetField.focusRingType == .none,
                  "Budget field must not draw a default focus ring before or after clicking")
     precondition(fixture.popoverContainer.frame.size == NSSize(width:320,height:292))
+    let topAlignedFrame = frameKeepingTopEdge(NSRect(x: 100, y: 250, width: 320, height: 250),
+                                              topEdge: 592)
+    precondition(topAlignedFrame.maxY == 592 && topAlignedFrame.minX == 100,
+                 "Page resizing must preserve the panel top edge")
+    let lightAppearance = NSAppearance(named: .aqua)!
+    let darkAppearance = NSAppearance(named: .darkAqua)!
+    let lightCardFill = usageCardFillColor(for: lightAppearance)
+    let darkCardFill = usageCardFillColor(for: darkAppearance)
+    let lightTrackFill = usageTrackFillColor(for: lightAppearance)
+    let darkTrackFill = usageTrackFillColor(for: darkAppearance)
+    precondition(lightCardFill.redComponent > 0.99 && darkCardFill.redComponent > 0.99,
+                 "Usage cards must use the launcher-matched gray surface")
+    precondition(lightCardFill.alphaComponent > 0.15 && darkCardFill.alphaComponent > 0.04
+                 && lightCardFill.alphaComponent < 0.25 && darkCardFill.alphaComponent < 0.12,
+                 "Usage card surface must remain legible in both appearances")
+    precondition(lightTrackFill.redComponent < 0.01 && darkTrackFill.redComponent > 0.99,
+                 "Usage tracks must follow the system label appearance")
     let savedRemaining = fixture.weeklyRemaining
     fixture.weeklyRemaining = nil
     let failedQuotaTitle = fixture.dashboardView(state:.normal).subviews
@@ -1820,7 +2313,7 @@ if CommandLine.arguments.contains("--self-test") {
     let dashboard=fixture.dashboardView(state:.normal)
     let gear=dashboard.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("设置") }!
     let back=settings.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("返回首页") }!
-    // The popover is top-anchored, so a taller Settings page keeps Back at the
+    // The panel is top-anchored, so a taller Settings page keeps Back at the
     // same on-screen position even though its frame y is larger.
     let dashboardOriginY = fixture.launcherView().frame.height + 4
     let rootHeight = dashboard.frame.height + dashboardOriginY
@@ -1843,9 +2336,9 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.settingsOpen = false
     let buildsBefore = fixture.panelBuildCount
     fixture.refreshMenu()
-    precondition(fixture.panelBuildCount == buildsBefore, "Closed popover must not rebuild its view tree")
+    precondition(fixture.panelBuildCount == buildsBefore, "Closed panel must not rebuild its view tree")
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.panelBuildCount == buildsBefore + 1, "Opening the popover must build it exactly once")
+    precondition(fixture.panelBuildCount == buildsBefore + 1, "Opening the panel must build it exactly once")
     precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224))
     fixture.settingsOpen = true
     fixture.refreshMenu()
@@ -1858,6 +2351,17 @@ if CommandLine.arguments.contains("--self-test") {
     budgetField?.stringValue = "1.50"
     if let budgetField { fixture.setWeeklyBudget(budgetField) }
     precondition(fixture.panelBuildCount == budgetBuildCount, "Committing the budget must not replace the focused text field")
+    let committedBudget = AppPreferences.store.double(forKey: "deepseekWeeklyBudget")
+    precondition(abs(committedBudget - 1.5 / 6.7) < 0.000001)
+    budgetField?.stringValue = ""
+    if let budgetField { fixture.setWeeklyBudget(budgetField) }
+    precondition(abs(AppPreferences.store.double(forKey: "deepseekWeeklyBudget") - committedBudget) < 0.000001,
+                 "An incidental empty field must restore the saved budget instead of clearing it")
+    precondition(budgetField?.stringValue.isEmpty == false)
+    budgetField?.stringValue = "0"
+    if let budgetField { fixture.setWeeklyBudget(budgetField) }
+    precondition(AppPreferences.store.double(forKey: "deepseekWeeklyBudget") == 0,
+                 "An explicit zero must still clear the budget")
     fixture.settingsOpen = false
     let suite="app.aidock.selftest."+UUID().uuidString
     let defaults=UserDefaults(suiteName:suite)!
@@ -1866,7 +2370,7 @@ if CommandLine.arguments.contains("--self-test") {
     defaults.removePersistentDomain(forName:suite)
     precondition(!ProxyAppChoice.valid(URL(fileURLWithPath:"/tmp")))
     print("PASS: bounded unresponsive CLI cleanup, missing CLI, stopped animations, same-position Back, invalid app selection")
-    print("PASS: duplicate wake coalescing, closed popover never rebuilt, on-screen settings still rebuilt")
+    print("PASS: duplicate wake coalescing, closed panel never rebuilt, on-screen settings still rebuilt")
     print("PASS: native symbols, contained settings controls, refresh running/success/failure states")
     for target in ProbeTarget.allCases {
         precondition(target.accepts(HTTPURLResponse(url: target.url, statusCode: target.expectedStatus, httpVersion: nil, headerFields: nil)!))
@@ -2030,11 +2534,12 @@ if CommandLine.arguments.contains("--self-test") {
                      "Usage cards must keep 8 pt between them")
     }
     fixture.usage = usage
-    UserDefaults.standard.set(10.0, forKey: "deepseekWeeklyBudget")
+    AppPreferences.store.set(10.0, forKey: "deepseekWeeklyBudget")
     precondition(abs((fixture.menuRemaining ?? -1) - 0.465) < 0.0001)
     precondition(fixture.menuQuotaText.contains("47%"))
     let threeButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(threeButtons.count == 3)
+    precondition(threeButtons.allSatisfy { $0 is HoverButton })
     precondition(threeButtons.allSatisfy { $0.frame.width == 96 && !$0.title.contains("…") })
     precondition(threeButtons.contains { $0.title == "cc-switch" && $0.image != nil })
     precondition(threeButtons.contains { $0.title == "代理" })
@@ -2113,7 +2618,7 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.refreshMenu(forcePanel: true)
     precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 416),
-                 "Three unsuppressed usage cards must expand the popover")
+                 "Three unsuppressed usage cards must expand the panel")
     let threeCards = fixture.dashboardView(state: .normal)
     precondition(threeCards.frame.height == 316)
     precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
@@ -2146,9 +2651,32 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(collapsedQuotaCard?.frame.minY == 8 && collapsedConnectivityTitle == nil,
                  "The last card must use the freed connectivity space")
     fixture.codexRunningOverride = true
+    fixture.refreshMenu(forcePanel: true)
+    let offlineRoot = fixture.popoverContainer.subviews.first {
+        $0.identifier?.rawValue == "overview-root"
+    }
+    let offlineDashboard = offlineRoot?.subviews.first {
+        $0.identifier?.rawValue == "dashboard"
+    }
+    let offlineLaunchers = offlineRoot?.subviews.first {
+        $0.identifier?.rawValue == "launchers"
+    }
+    let offlineCard = offlineDashboard?.subviews.first {
+        $0.identifier?.rawValue == "codex-quota-card"
+    }
+    precondition(offlineRoot?.subviews.contains {
+        $0.identifier?.rawValue == "launcher-separator"
+    } == false, "Proxy-off overview must not draw a launcher separator")
+    if let offlineDashboard, let offlineLaunchers, let offlineCard {
+        let cardBottom = offlineDashboard.frame.minY + offlineCard.frame.minY
+        precondition(cardBottom - offlineLaunchers.frame.maxY == 16,
+                     "Proxy-off overview must keep 16 pt between launchers and usage")
+    } else {
+        preconditionFailure("Proxy-off overview layout parts must exist")
+    }
     fixture.proxyRunningOverride = true
     fixture.refreshMenu(forcePanel: true)
-    UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    AppPreferences.store.set(0.0, forKey: "deepseekWeeklyBudget")
     let twoButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(twoButtons.count == 2)
     precondition(twoButtons.allSatisfy { $0.frame.width == 144 })
@@ -2158,16 +2686,19 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(CCSwitchUsageSnapshot.parseBudget("abc") == nil)
     precondition(CCSwitchUsageSnapshot.costText(nil) == "—")
     L10n.override = "zh-Hans"
-    precondition(CCSwitchUsageSnapshot.costText(0.5) == "¥0.500")
+    precondition(CCSwitchUsageSnapshot.costText(2.0) == "¥13.40")
+    precondition(CCSwitchUsageSnapshot.costText(magpie.todaySpend) == "¥0.838")
+    precondition(abs(UsageCurrency.usdAmount(fromDisplay: 13.4) - 2.0) < 0.000001)
     L10n.override = "en"
-    precondition(CCSwitchUsageSnapshot.costText(0.5) == "$0.500")
+    precondition(CCSwitchUsageSnapshot.costText(2.0) == "$2.00")
+    precondition(CCSwitchUsageSnapshot.costText(magpie.todaySpend) == "$0.125")
     L10n.override = "zh-Hans"
     precondition(CCSwitchUsageSnapshot.tokenText(1_500) == "2K")
     try? FileManager.default.removeItem(at: usageDB)
     try? FileManager.default.removeItem(at: oldUsageDB)
     print("PASS: cc-switch + Magpie aggregation, Codex coverage, one-to-three-card sizing, fallbacks and source transitions")
     let cachedError = QuotaSnapshot(lines:[L("未找到 Codex CLI")])
-    let savedLanguage = UserDefaults.standard.string(forKey:"language")
+    let savedLanguage = AppPreferences.store.string(forKey:"language")
     L10n.override = "en"
     precondition(cachedError.displayLines == ["Codex CLI not found"])
     precondition(Quota.countdown(now.addingTimeInterval(49 * 3600), now:now) == "Resets in 2d 1h")
@@ -2184,13 +2715,14 @@ if CommandLine.arguments.contains("--self-test") {
         }
         precondition(fixture.dashboardView(state:.normal).frame.height == 168)
     }
-    precondition(UserDefaults.standard.string(forKey:"language") == savedLanguage)
+    precondition(AppPreferences.store.string(forKey:"language") == savedLanguage)
     fixture.ccSwitchUsageVisibilityOverride = nil
     fixture.magpieUsageVisibilityOverride = nil
     fixture.codexRunningOverride = nil
     fixture.proxyRunningOverride = nil
-    if let savedBudget = savedBudget { UserDefaults.standard.set(savedBudget, forKey:"deepseekWeeklyBudget") }
-    else { UserDefaults.standard.removeObject(forKey:"deepseekWeeklyBudget") }
+    if let savedBudget = savedBudget { AppPreferences.store.set(savedBudget, forKey:"deepseekWeeklyBudget") }
+    else { AppPreferences.store.removeObject(forKey:"deepseekWeeklyBudget") }
+    AppPreferences.store.removePersistentDomain(forName: AppPreferences.testSuiteName)
     L10n.override = nil
     print("PASS: cached error localization, English countdown/status, bilingual settings fit, unchanged user language preference")
 
@@ -2215,5 +2747,6 @@ if CommandLine.arguments.contains("--self-test") {
         print(probe(target).map { "\(target.name) HTTPS latency: \($0) ms" } ?? "\(target.name) HTTPS probe unavailable")
     }
 } else {
-    let app=NSApplication.shared;let delegate=App();app.delegate=delegate;app.setActivationPolicy(.accessory);app.run()
+    let app=NSApplication.shared
+    let delegate=App();app.delegate=delegate;app.setActivationPolicy(.accessory);app.run()
 }

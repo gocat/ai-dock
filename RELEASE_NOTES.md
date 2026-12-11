@@ -1,3 +1,58 @@
+# December 11 update — build 46 / 1.0.0-rc.25
+
+- Isolated self-test preferences into `app.aidock.selftest`. Earlier tests ran inside the production bundle identifier and could leave the weekly budget changed or zero if a self-test stopped before restoring it.
+- Empty budget input now restores the saved value instead of clearing it. Entering an explicit `0` still clears the budget.
+- Moved the adaptive status panel to AppKit's `.hudWindow` material. The persistent top-anchored surface now tracks live light/dark appearance changes while overview and Settings replace each other in place.
+- The status icon now uses one target/action toggle on every macOS version. One click opens the panel and the next closes it; launch no longer opens the panel automatically.
+- Matched usage cards and launcher buttons to one adaptive neutral-gray surface. Cards retain their 10 pt rounded shape, while hover adds a 16% grayscale highlight without introducing the accent color.
+- The launcher row now follows the apps that are actually running, and the panel height follows the resulting content. When the proxy is stopped, the connectivity row and separator collapse.
+- Opening the panel now shows cached content immediately and defers the full app/usage rebuild by 60 ms, reducing the delay between clicking the status icon and seeing the panel.
+
+---
+
+# December 11 update — build 45 / 1.0.0-rc.24
+
+- Corrected local usage amounts. cc-switch and Magpie report estimated cost in USD; the Chinese interface now converts those figures with Magpie's cached CNY rate (`~/.cache/magpie/fxrate.json`) instead of merely replacing the dollar sign with `¥`. The English interface continues to show USD.
+- The shared weekly budget keeps a canonical USD value internally and converts only at display/edit time, so changing `¥` / `$` language cannot change the budget percentage. The real live Magpie total now matches its page and CLI (for example, `2.03 USD × 6.688236 ≈ ¥13.58`).
+- Briefly used the macOS 27 expanded-interface API for the status item; build 46 replaced it with an explicit click toggle after runtime verification showed inconsistent closing.
+
+---
+
+# December 11 update — build 44 / 1.0.0-rc.23
+
+- Removed the top pointer from the status panel. The window now sits 8 pt closer to the menu bar, leaving the same compact gap used by native menu extras.
+- The status-item icon now shows a compact selection capsule in the same frame as the panel, matching native menu-bar icon-plus-background behaviour. It restores the icon-only appearance when the panel closes.
+
+---
+
+# December 11 update — build 43 / 1.0.0-rc.22
+
+- Refined the status-item arrow so only its apex is rounded. The two connections to the panel body now meet it with sharp joins and no rounded shoulders.
+
+---
+
+# December 11 update — build 42 / 1.0.0-rc.21
+
+- Rounded the status-item arrow apex while keeping it part of the same panel material mask.
+- Usage-card fills now resolve explicitly for the current Aqua or Dark Aqua appearance, restoring the card surface in light mode while keeping the existing contrast in dark mode.
+
+---
+
+# December 11 update — build 41 / 1.0.0-rc.20
+
+- Restored the status-item arrow above the custom panel.
+- Replaced the material view's outline and layer corner radius with one alpha mask that combines an 18 pt rounded body and the top arrow. This removes the white edge without adding a separate arrow surface.
+
+---
+
+# December 11 update — build 40 / 1.0.0-rc.19
+
+- Replaced the `NSPopover` host with a persistent, borderless, top-anchored `NSPanel` backed by one stable `NSVisualEffectView`. This follows Magpie's status-panel architecture and keeps the window and material alive across navigation.
+- Overview and Settings now swap in place with the panel top fixed. The previous fade, blank frame and animated height path are gone, eliminating the control flash recorded in the previous build.
+- Clicking outside closes the panel; Escape dismisses it; the key-window exception keeps the budget field editable while Settings is open.
+
+---
+
 # December 11 update — build 39 / 1.0.0-rc.18
 
 - Added automatic Magpie usage through its local aggregate API, including today/7-day cost, tokens, calls, errors, and a reliable Codex-agent coverage check.
@@ -5,7 +60,7 @@
 - The dashboard now composes one to three usage cards from actual source coverage, with 8 pt between cards and above the connectivity row. Codex remains visible whenever source data is unavailable or does not cover it.
 - The bottom launcher row now follows running apps: Codex, cc-switch, Magpie, and the selected proxy appear only while they are running. Four entries use a compact two-row layout; when the proxy is stopped, the ChatGPT / Google connectivity area is removed.
 - The configured weekly budget is shared by every active usage source and the menu-bar arc follows their combined weekly spend. A source that covers Codex naturally includes Codex spend; missing source prices are never treated as zero.
-- Settings/overview navigation now keeps the top anchor fixed, animates the height transition, and crossfades content. Reduce Motion uses an immediate switch.
+- Settings/overview navigation keeps the popover's top edge fixed, fades the old page fully out, animates the height while content is invisible, then fades the new page in. With the proxy stopped, the overview also removes the launcher separator and keeps exactly 16 pt between buttons and usage.
 - Compacted Settings to 320×250 pt so the shared-budget row uses the same 25 pt rhythm as neighboring controls and sits closer to the footer. The budget field no longer takes focus or draws a focus ring by default; clicking outside finishes editing.
 
 ---

@@ -1,9 +1,24 @@
 import Foundation
 
+enum AppPreferences {
+    static let testSuiteName = "app.aidock.selftest"
+    static var store: UserDefaults {
+        if ProcessInfo.processInfo.arguments.contains("--self-test"),
+           let defaults = UserDefaults(suiteName: testSuiteName) {
+            return defaults
+        }
+        return .standard
+    }
+    static func resetTestStore() {
+        guard ProcessInfo.processInfo.arguments.contains("--self-test") else { return }
+        store.removePersistentDomain(forName: testSuiteName)
+    }
+}
+
 enum L10n {
     static var override: String?
     static var english: Bool {
-        let value = override ?? UserDefaults.standard.string(forKey:"language") ?? "system"
+        let value = override ?? AppPreferences.store.string(forKey:"language") ?? "system"
         if value == "en" { return true }
         if value == "zh-Hans" { return false }
         return !(Locale.preferredLanguages.first ?? "en").hasPrefix("zh")

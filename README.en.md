@@ -4,7 +4,7 @@
 
 [简体中文](README.md) · English
 
-A native macOS menu bar utility for **Codex weekly quota, local cc-switch / Magpie usage, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
+A native macOS menu bar utility that detects which of Codex, cc-switch, Magpie, and the selected proxy are running, then composes only the relevant usage cards and launchers. One shared weekly budget can combine active sources, with costs shown in CNY for the Chinese interface and USD for English. It focuses on **Codex weekly quota, local cc-switch / Magpie usage, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
 
 **Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a shared weekly budget across active local usage sources. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
 
@@ -36,7 +36,7 @@ Quota reads currently use the Codex CLI inside `/Applications/ChatGPT.app` and i
 
 The animated guide is about 75 KB, with eased transitions and readable holds. The outer arc shows 100%, 50%, and 0% remaining quota. Green, orange, and red center dots mean OK, slow, and unreachable; orange matches the panel swatch. Zero quota does not mean a network failure; unknown quota uses a dashed arc. Examples show color mode, and connectivity does not establish VPN or Codex session health.
 
-Supports light and dark appearances. This showcase renders native views with synthetic example data; the illustration predates the new monochrome Codex and Clash launcher icons. Actual popover material varies with system appearance and background.
+Supports light and dark appearances. This showcase renders native views with synthetic example data; the illustration predates the new monochrome Codex and Clash launcher icons. The actual status-panel material updates with the system appearance and background.
 
 ## Language
 
@@ -50,7 +50,7 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 - Independently measures HTTPS response times to ChatGPT and Google while the selected proxy app is running. The connectivity row disappears when that app exits.
 - Opens Codex, cc-switch, Magpie, and the selected proxy app only while they are running; it does not change proxy settings or connect a VPN. Launchers use an icon plus a short label, with four entries arranged in two rows so names stay readable. Full names remain in tooltips and accessibility labels.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
-- Keeps a compact, content-sized popover with 8 pt between cards and above the connectivity row. Settings navigation uses a top-anchored size transition and crossfade, or switches instantly with Reduce Motion.
+- Keeps a compact, content-sized panel with 8 pt between cards and above the connectivity row. When the proxy is stopped, the connectivity row and launcher separator disappear, leaving compact spacing between the launcher row and usage card. Overview and Settings replace each other in one persistent, top-anchored panel whose height follows its content. It uses AppKit's `.hudWindow` material and tracks the system light/dark appearance live. Usage cards and launchers share a neutral gray surface; pointer hover adds a grayscale highlight.
 
 Quota refreshes every 5 minutes; cc-switch usage is re-read on the same cadence, and network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
 
@@ -90,13 +90,13 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 
 Probes use ephemeral URLSession instances without app-supplied credentials or cookies. Response bodies are discarded, not logged. Requests follow system networking and proxy rules; different hosts may take different routes. Reachability does not establish VPN connectivity or Codex session health.
 
-AI Dock opens `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_request_logs` while cc-switch runs. It never selects `settings_config` or credentials. While Magpie runs, AI Dock reads only its local aggregate usage endpoints on `127.0.0.1`; it does not read request bodies or accounts. Both costs are local estimates. A source hides the standalone Codex card only when its data explicitly reports Codex usage; failure keeps Codex visible.
+AI Dock opens `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_request_logs` while cc-switch runs. It never selects `settings_config` or credentials. While Magpie runs, AI Dock reads only its local aggregate usage endpoints on `127.0.0.1`; it does not read request bodies or accounts. Both costs are local USD estimates. The Chinese interface converts them with Magpie's cached exchange rate, while English keeps USD; the shared weekly budget is stored canonically in USD and converted only for display and editing. A source hides the standalone Codex card only when its data explicitly reports Codex usage; failure keeps Codex visible.
 
 Language, latency threshold, monochrome mode, sound, and a bookmark for the selected app are stored locally. Launch at login is opt-in and managed by the system login-item service. The app does not change login credentials or network settings. This describes the app's code, not a complete traffic audit of the Codex CLI or system dependencies.
 
 ## Performance and limitations
 
-The current schedule implies up to 240 HTTPS checks and 12 CLI launches per hour. A single idle sample showed about 57 MiB of memory and 0.0% CPU; this is not a battery-life measurement. A closed popover now only updates the menu-bar item instead of rebuilding its view tree, which changes AppKit work but not the request count. See [performance research](PERFORMANCE.md) for remaining proposals and the validation plan.
+The current schedule implies up to 240 HTTPS checks and 12 CLI launches per hour. A single idle sample showed about 57 MiB of memory and 0.0% CPU; this is not a battery-life measurement. A closed panel only updates the menu-bar item instead of rebuilding its view tree, which changes AppKit work but not the request count. See [performance research](PERFORMANCE.md) for remaining proposals and the validation plan.
 
 Real expired-login cases, extended sleep/wake testing, and broader OS/architecture coverage remain pending. Multi-account, other AI providers, WorkBuddy, Doubao Work, and Windows support are future research, not shipped features. See [product scope](PRODUCT.md) and [validation](VALIDATION.md).
 
@@ -106,4 +106,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.18` (build 39) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview composes one to three usage cards and only shows launchers for running apps; Settings uses a compact 320×250 pt layout and the budget field does not take focus by default.
+Local candidate `1.0.0-rc.25` (build 46) is not a final release. The panel uses a persistent, top-anchored native window like Magpie; overview and Settings replace each other in place. Its background uses AppKit's `.hudWindow` material and follows the system light/dark appearance live. The status icon always toggles on click: the first click opens the panel and the next closes it; launch no longer opens it automatically. Opening shows cached content immediately, then rebuilds running-app and usage-card state after 60 ms. Usage amounts convert between USD and CNY instead of relabeling the same number. Self-tests use an isolated preferences suite and cannot change production language or budget settings. Empty budget input restores the saved value; only an explicit `0` clears it. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview composes one to three usage cards and only shows launchers for running apps; Settings uses a compact 320×250 pt layout and the budget field does not take focus by default.
