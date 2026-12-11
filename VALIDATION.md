@@ -2,6 +2,12 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 37 / 1.0.0-rc.16: fixed layout and cc-switch launcher
+
+macOS CI passed on `macos-26`: `build.sh` compiled, ad-hoc signed, and every self-test group passed. New assertions cover the fixed 320×292 container, two-versus-three launcher layouts, no ellipsis in three-up titles, text width fit, a non-nil cc-switch icon, and the bilingual short label.
+
+Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, repeated Settings/Back navigation, actual three-button spacing); cc-switch app discovery when installed outside the two Applications folders; behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
+
 ## Build 36 / 1.0.0-rc.15: cc-switch usage
 
 Source-level checks passed: Swift syntax parsed without errors for both source files; the read-only SQL was exercised against the current `~/.cc-switch/cc-switch.db` (schema 31) and returned the expected DeepSeek totals; the table aggregation was cross-checked with an independent SQLite query. No credentials were selected or printed.

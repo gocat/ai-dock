@@ -1,3 +1,13 @@
+# December 11 update — build 37 / 1.0.0-rc.16
+
+- Fixed 320×292 pt panel for both the overview and Settings. A persistent container view swaps only its child, so opening Settings cannot leave content offset to the bottom-left or add an unclickable blank band.
+- With cc-switch usage enabled, the bottom row has three launchers: Codex, cc-switch, and the selected proxy app. Three-up buttons use an icon plus a short label (Codex / cc-switch / 代理 or Proxy) with no ellipsis; full names remain in tooltips and accessibility labels. Language changes re-render the proxy short label.
+- cc-switch is located by app name under `/Applications` and `~/Applications`; the button only opens the app and does not change any configuration.
+- The menu-bar ring follows DeepSeek weekly budget whenever cc-switch usage is enabled, and returns to Codex when it is disabled.
+- Builds now embed the source commit (`AIDockCommit`), shown by `--diagnose` and in the Settings version tooltip.
+
+---
+
 # December 11 update — build 36 / 1.0.0-rc.15
 
 - Optional DeepSeek usage from cc-switch: AI Dock reads `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_request_logs`, matching a DeepSeek provider name or any model name containing DeepSeek. It shows today's/week's estimated cost, tokens, requests, HTTP 402 count and last update. Credentials and `settings_config` are never selected.

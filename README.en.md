@@ -47,7 +47,7 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
 - Optionally shows the DeepSeek usage recorded locally by cc-switch: today's estimated cost, tokens, request count, and a Monday-resetting weekly budget. Enabling it also switches the menu-bar source to DeepSeek; disabling it returns to Codex.
 - Independently measures HTTPS response times to ChatGPT and Google.
-- Opens Codex and a user-selected proxy app; it does not change proxy settings or connect a VPN.
+- Opens Codex, cc-switch (when its usage is enabled), and a user-selected proxy app; it does not change proxy settings or connect a VPN. With three buttons, launchers use an icon plus a short label (Codex / cc-switch / Proxy) with no ellipsis; the full name stays in the tooltip and accessibility label.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
 - Keeps a compact popover. Reopening it returns to the overview.
 
@@ -105,4 +105,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.15` (build 36) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview and Settings are both fixed at 320×292 pt; with cc-switch usage disabled, the lower card shows an enable prompt.
+Local candidate `1.0.0-rc.16` (build 37) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview and Settings are both fixed at 320×292 pt; with cc-switch usage disabled, the lower card shows an enable prompt.

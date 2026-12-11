@@ -2,6 +2,13 @@
 
 更新日期：2026-12-11。本文记录产品方向与实际边界，供后续评审和整理公开说明使用；不是发布公告或交付承诺。
 
+## 2026-12-11 build 37：固定布局与 cc-switch 启动入口
+
+- 首页和设置页固定 320×292 pt，popover 使用固定容器，只替换子视图；不再在运行时切换高度，避免内容被推到左下角或顶部出现不可点击空白。
+- 启用 cc-switch 用量后，底部启动按钮从两个变为三个：Codex、cc-switch、代理应用。三按钮使用图标 + 短名（Codex / cc-switch / 代理或 Proxy），不显示省略号；完整名称保留在悬停和无障碍标签里。Codex 与 cc-switch 使用语言中性英文名，代理按钮随语言显示“代理 / Proxy”。
+- cc-switch 入口按应用名在 `/Applications` 和 `~/Applications` 中查找，只负责打开应用，不切换配置或修改代理。
+- 版本记为 `1.0.0-rc.16` / build 37。macOS CI 已通过编译、签名和全部自测；本机界面验收仍待完成。
+
 ## 2026-12-11 build 36 进展：cc-switch 用量与周预算
 
 - **只读接入 cc-switch 用量**：新增 `CCSwitchUsageStore`，用系统 SQLite3 以只读方式打开 `~/.cc-switch/cc-switch.db`，关联 `providers` 与 `proxy_request_logs`，聚合今日与本周的请求数、输入/输出 token 和 cc-switch 估算花费。匹配条件是供应商名为 DeepSeek，或模型名中含 DeepSeek，因此也能覆盖没有供应商归属的会话日志；只查询供应商名称和用量字段，不读取 `settings_config` 或凭据；数据库缺失、旧 schema 或查询失败时静默降级，不影响 Codex 额度与连通性。
