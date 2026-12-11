@@ -1203,21 +1203,32 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
 }
 if CommandLine.arguments.contains("--self-test") {
+    func stage(_ text: String) {
+        try? FileHandle.standardError.write(contentsOf: Data("STAGE: \(text)\n".utf8))
+    }
     L10n.override = "zh-Hans"
+    stage("NSApplication")
     let _ = NSApplication.shared
+    stage("App init")
     let fixture = App()
+    stage("defaults")
     let savedShowUsage = UserDefaults.standard.object(forKey: "showCCSwitchUsage")
     let savedMenuSource = UserDefaults.standard.object(forKey: "menuQuotaSource")
     let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    stage("settingsView")
     let settings = fixture.settingsView()
+    stage("settings frame \(settings.frame)")
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
+    stage("settings bounds")
     precondition(settings.frame.size == NSSize(width:320,height:330))
+    stage("dashboard compact")
     precondition(fixture.dashboardView(state:.normal).frame.height == 166)
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
     precondition(fixture.dashboardView(state:.normal).frame.height == 166)
+    stage("early UI checks done")
     fixture.settingsOpen=true
     fixture.popoverDidClose(Notification(name:NSPopover.didCloseNotification))
     precondition(!fixture.settingsOpen)
