@@ -437,6 +437,11 @@ final class RefreshGlyphButton: NSButton {
         }
     }
     var isSpinning: Bool { glyph.animation(forKey:"rotation") != nil }
+    func forceRedraw() {
+        renderedAppearance = nil
+        renderedScale = 0
+        update(phase)
+    }
     func hasFixedRotationCenter()->Bool {
         glyph.bounds == CGRect(x:0,y:0,width:32,height:32) && glyph.position == CGPoint(x:16,y:16) && glyph.anchorPoint == CGPoint(x:0.5,y:0.5) && CATransform3DIsIdentity(layer!.transform)
     }
@@ -743,6 +748,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             if self.popover.contentViewController?.view.frame.size != target {
                 self.popover.contentViewController?.view.frame = NSRect(origin: .zero, size: target)
             }
+            if self.refreshGlyph.superview != nil { self.refreshGlyph.forceRedraw() }
         }
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
