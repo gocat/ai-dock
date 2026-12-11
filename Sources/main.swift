@@ -1203,6 +1203,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
 }
 if CommandLine.arguments.contains("--self-test") {
+    L10n.override = "zh-Hans"
     let _ = NSApplication.shared
     let fixture = App()
     let savedShowUsage = UserDefaults.standard.object(forKey: "showCCSwitchUsage")
