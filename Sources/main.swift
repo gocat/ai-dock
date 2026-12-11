@@ -981,7 +981,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         if let remaining = remaining { valueText = "\(Int((remaining * 100).rounded()))%" }
         else if usage.available { valueText = CCSwitchUsageSnapshot.costText(usage.todaySpend) }
         else { valueText = "—" }
-        let value = label(valueText, 214, 88, 78, 12, .aidockSecondary)
+        let value = label(valueText, 214, 88, 78, 12, .aidockSecondary, .regular)
         value.alignment = .right
         if let remaining = remaining {
             value.setAccessibilityLabel(T("DeepSeek 本周预算剩余 \(Int((remaining * 100).rounded()))%，本周已用 \(CCSwitchUsageSnapshot.costText(usage.weekSpend))", "DeepSeek weekly budget remaining: \(Int((remaining * 100).rounded()))%"))
@@ -1011,7 +1011,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             if usage.isStale { parts.append(L("数据偏旧")) }
         }
         let detailText = parts.joined(separator: " · ")
-        let detail = label(detailText, 16, 54, 276, 10, .aidockSecondary)
+        let detail = label(detailText, 16, 54, 276, 10, .aidockSecondary, .regular)
         detail.lineBreakMode = .byTruncatingTail
         var tip: [String] = [T("来源：cc-switch 本地用量记录（只读，不含密钥）", "Source: cc-switch local usage (read-only, no credentials)")]
         if usage.available {
