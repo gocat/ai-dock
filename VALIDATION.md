@@ -10,7 +10,7 @@ macOS CI passed on `macos-26` (run 48744799692): `build.sh` compiled with SQLite
 
 Self-test coverage: fixture database with two providers and five usage rows verifies today/week totals, token sums, 402 counting, ISO Monday week start, budget remaining and zero clamp, full budget with no usage, unpriced rows not treated as zero spend, missing database, older schema without `status_code`, panel height 166 → 236 when the card is shown, and bilingual budget parsing.
 
-Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, actual text fit at 330 pt Settings); behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
+Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, actual text fit at the fixed 320×292 pt layout); behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
 
 
 ## 2026-11-12: 1.0 candidate, build 24

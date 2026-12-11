@@ -601,10 +601,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         UserDefaults.standard.string(forKey: "ccSwitchProvider") ?? CCSwitchUsageSnapshot.defaultProvider
     }
     var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
-    var menuQuotaSource: String {
-        if let value = UserDefaults.standard.string(forKey: "menuQuotaSource") { return value }
-        return showCCSwitchUsage ? "deepseek" : "codex"
-    }
+    var menuQuotaSource: String { showCCSwitchUsage ? "deepseek" : "codex" }
     var menuRemaining: Double? {
         guard menuQuotaSource == "deepseek" else { return weeklyRemaining }
         guard showCCSwitchUsage else { return nil }
@@ -804,22 +801,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         UserDefaults.standard.set(values[sender.indexOfSelectedItem], forKey: "language")
         refreshMenu(forceSettings:true)
     }
-    @objc func setMenuQuotaSource(_ sender: NSPopUpButton) {
-        let values = ["codex", "deepseek"]
-        guard values.indices.contains(sender.indexOfSelectedItem) else { return }
-        let value = values[sender.indexOfSelectedItem]
-        UserDefaults.standard.set(value, forKey: "menuQuotaSource")
-        if value == "deepseek" && !showCCSwitchUsage {
-            UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
-            checkUsage()
-        }
-        refreshMenu(forceSettings:true)
-    }
     @objc func toggleCCSwitchUsage() {
-        let enable = !showCCSwitchUsage
-        UserDefaults.standard.set(enable, forKey: "showCCSwitchUsage")
-        UserDefaults.standard.set(enable ? "deepseek" : "codex", forKey: "menuQuotaSource")
-        if enable { checkUsage() }
+        UserDefaults.standard.set(!showCCSwitchUsage, forKey: "showCCSwitchUsage")
+        if showCCSwitchUsage { checkUsage() }
         refreshMenu(forceSettings:true)
     }
     @objc func setWeeklyBudget(_ sender: NSTextField) {
@@ -838,7 +822,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         refreshMenu(forceSettings:true)
     }
     func settingsView() -> NSView {
-        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:330))
+        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:292))
         view.identifier=NSUserInterfaceItemIdentifier("settings")
         func text(_ title:String,_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ size:CGFloat = 12)->NSTextField {
             let label=NSTextField(labelWithString:title)
@@ -846,13 +830,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             label.frame=NSRect(x:x,y:y,width:width,height:18)
             view.addSubview(label);return label
         }
-        let title=text(L("设置"),48,295,190,14)
+        let title=text(L("设置"),48,257,190,14)
         title.font = .systemFont(ofSize:14,weight:.semibold)
-        let back = RefreshGlyphButton(frame:NSRect(x:12,y:288,width:32,height:32))
+        let back = RefreshGlyphButton(frame:NSRect(x:12,y:250,width:32,height:32))
         back.fixedSymbol="chevron.left";back.target=self;back.action = #selector(closeSettings)
         back.toolTip=L("返回首页");back.setAccessibilityLabel(L("返回首页"));view.addSubview(back)
-        _ = text(L("语言"),16,265,136,11)
-        let language = NSPopUpButton(frame:NSRect(x:16,y:242,width:136,height:22),pullsDown:false)
+        _ = text(L("语言"),16,232,136,11)
+        let language = NSPopUpButton(frame:NSRect(x:16,y:209,width:136,height:22),pullsDown:false)
         language.controlSize = .small
         language.addItems(withTitles:[L("跟随系统"), "简体中文", "English"])
         language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:UserDefaults.standard.string(forKey:"language") ?? "system") ?? 0)
@@ -868,36 +852,27 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             toggle.setAccessibilityLabel(title);view.addSubview(toggle)
         }
         let loginStatus = SMAppService.mainApp.status
-        toggleRow(T("开机启动", "Launch at login"),220,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
-        toggleRow(L("单色菜单栏图标"),193,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(T("故障提示音", "Failure alert sound"),166,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
-        _ = text(L("超过多久算偏慢"),16,133,108)
+        toggleRow(T("开机启动", "Launch at login"),184,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
+        toggleRow(L("单色菜单栏图标"),159,monochrome ? .on : .off,#selector(toggleMonochrome))
+        toggleRow(T("故障提示音", "Failure alert sound"),134,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
+        _ = text(L("超过多久算偏慢"),16,79,108)
         let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
-        choices.frame=NSRect(x:128,y:133,width:176,height:20)
+        choices.frame=NSRect(x:128,y:79,width:176,height:20)
         choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
         choices.setAccessibilityLabel(L("延迟超过所选时间时显示偏慢"))
         choices.toolTip=L("仅改变偏慢状态标识，不触发弹窗提醒");view.addSubview(choices)
         let proxy = NSButton(title:ProxyAppChoice.resolve().map { ProxyAppChoice.name($0) } ?? T("选择应用…", "Choose app…"),target:self,action:#selector(chooseProxy))
         proxy.bezelStyle = .rounded;proxy.controlSize = .small;proxy.font = .systemFont(ofSize:11)
-        proxy.frame=NSRect(x:168,y:242,width:136,height:22)
+        proxy.frame=NSRect(x:168,y:209,width:136,height:22)
         proxy.cell?.lineBreakMode = .byTruncatingTail
         proxy.toolTip=T("选择要打开的代理应用（不控制连接）", "Choose a proxy app to open; does not control connections")
         proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
-        _ = text(T("代理应用", "Proxy app"),168,265,136,11)
+        _ = text(T("代理应用", "Proxy app"),168,232,136,11)
 
-        _ = text(T("菜单栏主来源", "Menu bar source"),16,103,108,11)
-        let source = NSPopUpButton(frame:NSRect(x:128,y:80,width:176,height:22),pullsDown:false)
-        source.controlSize = .small
-        source.addItems(withTitles:[T("Codex 周额度", "Codex weekly quota"), T("DeepSeek 周预算", "DeepSeek weekly budget")])
-        source.selectItem(at: menuQuotaSource == "deepseek" ? 1 : 0)
-        source.target=self;source.action = #selector(setMenuQuotaSource(_:))
-        source.setAccessibilityLabel(T("菜单栏主来源", "Menu bar source"))
-        source.toolTip=T("菜单栏圆环跟随的来源", "Source shown by the menu-bar ring")
-        view.addSubview(source)
-        toggleRow(T("显示 cc-switch 用量", "Show cc-switch usage"),56,showCCSwitchUsage ? .on : .off,#selector(toggleCCSwitchUsage))
-        _ = text(T("DeepSeek 周预算 (USD)", "DeepSeek weekly budget (USD)"),16,26,180,11)
-        let budget = NSTextField(frame:NSRect(x:200,y:24,width:104,height:22))
+        toggleRow(T("显示 cc-switch 用量", "Show cc-switch usage"),109,showCCSwitchUsage ? .on : .off,#selector(toggleCCSwitchUsage))
+        _ = text(T("DeepSeek 周预算 (USD)", "DeepSeek weekly budget (USD)"),16,46,180,11)
+        let budget = NSTextField(frame:NSRect(x:200,y:44,width:104,height:22))
         budget.controlSize = .small
         budget.alignment = .right
         budget.placeholderString = T("未启用", "Off")
@@ -917,13 +892,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         return view
     }
     func dashboardView(state: ProbeState) -> NSView {
-        let usageVisible = showCCSwitchUsage
-        // The refresh button is reused across rebuilds. Detach it first so a
-        // previous dashboard that is still being replaced cannot keep it hidden.
+        // The panel keeps a fixed height: the lower card either shows cc-switch
+        // usage or a prompt to enable it. This avoids resizing the popover when
+        // settings are opened, which previously clipped the top controls.
         refreshGlyph.removeFromSuperview()
         refreshGlyph.isHidden = false
-        let usageCardHeight: CGFloat = usageVisible ? 70 : 0
-        let height:CGFloat = 166 + usageCardHeight
+        let height: CGFloat = 236
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -933,7 +907,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             view.addSubview(field)
             return field
         }
-        let quotaY = 54 + usageCardHeight
+        let quotaY: CGFloat = 124
         let quotaCard=NSView(frame:NSRect(x:6,y:quotaY,width:296,height:66))
         quotaCard.wantsLayer=true;quotaCard.layer?.cornerRadius=10
         quotaCard.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
@@ -968,7 +942,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         detail.toolTip = details.joined(separator:"\n")
         detail.setAccessibilityLabel(details.joined(separator:"；"))
 
-        if usageVisible { addUsageCard(to: view, label: { label($0, $1, $2, $3, $4, $5, $6) }) }
+        addUsageCard(to: view, label: { label($0, $1, $2, $3, $4, $5, $6) })
 
         let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
         for (index, target) in targets.enumerated() {
@@ -1012,6 +986,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         card.wantsLayer=true;card.layer?.cornerRadius=10
         card.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
         view.addSubview(card)
+        if !showCCSwitchUsage {
+            let title = label(T("cc-switch 用量", "cc-switch usage"), 16, 88, 180, 13, .labelColor, .semibold)
+            title.lineBreakMode = .byTruncatingTail
+            let value = label(T("未启用", "Off"), 214, 88, 78, 12, .aidockSecondary, .regular)
+            value.alignment = .right
+            let detail = label(T("在设置中启用，读取本机 DeepSeek 用量与周预算", "Enable in Settings to read local DeepSeek usage and weekly budget"), 16, 54, 276, 10, .aidockSecondary, .regular)
+            detail.lineBreakMode = .byTruncatingTail
+            detail.toolTip = T("打开设置，启用“显示 cc-switch 用量”", "Open Settings and enable “Show cc-switch usage”")
+            detail.setAccessibilityLabel(detail.toolTip ?? detail.stringValue)
+            return
+        }
         let title = label("\(usage.provider) · cc-switch", 16, 88, 180, 13, .labelColor, .semibold)
         title.lineBreakMode = .byTruncatingTail
         let budget = deepseekWeeklyBudget
@@ -1246,23 +1231,19 @@ if CommandLine.arguments.contains("--self-test") {
     let _ = NSApplication.shared
     let fixture = App()
     let savedShowUsage = UserDefaults.standard.object(forKey: "showCCSwitchUsage")
-    let savedMenuSource = UserDefaults.standard.object(forKey: "menuQuotaSource")
     let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
-    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
-    UserDefaults.standard.removeObject(forKey: "menuQuotaSource")
     UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
     precondition(fixture.menuQuotaSource == "deepseek", "Enabling cc-switch usage must default the menu bar to DeepSeek")
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     precondition(fixture.menuQuotaSource == "codex")
-    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
-    precondition(settings.frame.size == NSSize(width:320,height:330))
-    precondition(fixture.dashboardView(state:.normal).frame.height == 166)
+    precondition(settings.frame.size == NSSize(width:320,height:292))
+    precondition(fixture.dashboardView(state:.normal).frame.height == 236)
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
-    precondition(fixture.dashboardView(state:.normal).frame.height == 166)
+    precondition(fixture.dashboardView(state:.normal).frame.height == 236)
     fixture.settingsOpen=true
     fixture.popoverDidClose(Notification(name:NSPopover.didCloseNotification))
     precondition(!fixture.settingsOpen)
@@ -1451,13 +1432,13 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(!oldUsage.available, "Old cc-switch schema must degrade instead of returning wrong totals")
     fixture.usage = usage
     UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
-    precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must extend the panel by 70 pt")
+    precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must keep the fixed panel height")
     UserDefaults.standard.set("deepseek", forKey: "menuQuotaSource")
     UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
     precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
     precondition(fixture.menuQuotaText.contains("65%"))
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
-    precondition(fixture.dashboardView(state: .normal).frame.height == 166, "Hidden usage card must restore the compact panel")
+    precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Placeholder card must keep the fixed panel height")
     UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
     precondition(CCSwitchUsageSnapshot.parseBudget("12,5") == 12.5)
@@ -1480,18 +1461,16 @@ if CommandLine.arguments.contains("--self-test") {
     for language in ["en", "zh-Hans"] {
         L10n.override = language
         let settings = fixture.settingsView()
-        precondition(settings.frame.size == NSSize(width:320,height:330))
+        precondition(settings.frame.size == NSSize(width:320,height:292))
         precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
         for field in settings.subviews.compactMap({ $0 as? NSTextField }) {
             precondition(field.attributedStringValue.size().width <= field.frame.width + 1, "Settings text overflow: " + field.stringValue)
         }
-        precondition(fixture.dashboardView(state:.normal).frame.height == 166)
+        precondition(fixture.dashboardView(state:.normal).frame.height == 236)
     }
     precondition(UserDefaults.standard.string(forKey:"language") == savedLanguage)
     if let savedShowUsage = savedShowUsage { UserDefaults.standard.set(savedShowUsage, forKey:"showCCSwitchUsage") }
     else { UserDefaults.standard.removeObject(forKey:"showCCSwitchUsage") }
-    if let savedMenuSource = savedMenuSource { UserDefaults.standard.set(savedMenuSource, forKey:"menuQuotaSource") }
-    else { UserDefaults.standard.removeObject(forKey:"menuQuotaSource") }
     if let savedBudget = savedBudget { UserDefaults.standard.set(savedBudget, forKey:"deepseekWeeklyBudget") }
     else { UserDefaults.standard.removeObject(forKey:"deepseekWeeklyBudget") }
     L10n.override = nil
