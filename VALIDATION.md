@@ -6,6 +6,8 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 macOS CI passed on `macos-26`: `build.sh` compiled, ad-hoc signed, and every self-test group passed. New assertions cover the fixed 320×292 container, two-versus-three launcher layouts, no ellipsis in three-up titles, text width fit, a non-nil cc-switch icon, and the bilingual short label.
 
+Actual UI QA on the owner's Mac found that the three-up proxy launcher still displayed `Clash` instead of the documented localized short label. The three-up row now uses `代理` / `Proxy`; the legacy two-up row keeps `Clash`. Added self-test assertions for both localized labels, rebuilt successfully, and verified the Chinese and English layouts with no ellipsis or clipping. Toggling cc-switch usage off restored the two-button `打开 Codex / 打开 Clash` layout and toggling it back restored the three-button row. The cc-switch button launched the installed app successfully. The owner's language and cc-switch visibility preferences were restored after testing.
+
 Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, repeated Settings/Back navigation, actual three-button spacing); cc-switch app discovery when installed outside the two Applications folders; behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
 
 ## Build 36 / 1.0.0-rc.15: cc-switch usage

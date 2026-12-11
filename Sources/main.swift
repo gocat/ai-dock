@@ -1075,7 +1075,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let proxy = ProxyAppChoice.resolve()
         let isClash = proxy.map { Bundle(url:$0)?.bundleIdentifier == "io.github.clash-verge-rev.clash-verge-rev" || ProxyAppChoice.name($0).lowercased().hasPrefix("clash") } ?? false
         let proxyTitle = proxy.map { T("打开 \(isClash ? "Clash" : ProxyAppChoice.name($0))", "Open \(isClash ? "Clash" : ProxyAppChoice.name($0))") } ?? T("选择应用", "Choose app")
-        let proxyShort = isClash ? "Clash" : T("代理", "Proxy")
+        // The three-up row uses a generic, localized proxy label so every app
+        // has the same compact treatment. Keep the legacy Clash label in the
+        // two-up row.
+        let proxyShort = !showCCSwitchUsage && isClash ? "Clash" : T("代理", "Proxy")
         var entries: [(title: String, short: String, symbol: String, resource: String?, action: Selector)] = [
             (L("打开 Codex"), "Codex", "terminal", "LauncherCodex", #selector(openCodex))
         ]
@@ -1095,9 +1098,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             button.isBordered = true
             button.font = .systemFont(ofSize: threeUp ? 12 : 13, weight: .medium)
             if threeUp {
-                // Three buttons share 308 pt. Use the short, language-neutral
-                // label and never apply ellipsis; the full name stays in the
-                // tooltip and accessibility label.
+                // Three buttons share 308 pt. Use the short label and never
+                // apply ellipsis; the full name stays in the tooltip and
+                // accessibility label.
                 button.title = entry.short
             } else {
                 // AppKit's large push bezel may wrap titles despite NSCell.wraps.
@@ -1485,6 +1488,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(threeButtons.count == 3)
     precondition(threeButtons.allSatisfy { $0.frame.width == 96 && !$0.title.contains("…") })
     precondition(threeButtons.contains { $0.title == "cc-switch" && $0.image != nil })
+    precondition(threeButtons.contains { $0.title == "代理" })
     for button in threeButtons {
         let textWidth = (button.title as NSString).size(withAttributes: [.font: button.font!]).width
         precondition(textWidth <= button.frame.width - 30, "Launcher title must not clip: \(button.title)")
@@ -1493,6 +1497,7 @@ if CommandLine.arguments.contains("--self-test") {
     let englishButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(englishButtons.count == 3 && englishButtons.allSatisfy { !$0.title.contains("…") })
     precondition(englishButtons.contains { $0.title == "cc-switch" })
+    precondition(englishButtons.contains { $0.title == "Proxy" })
     L10n.override = "zh-Hans"
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Placeholder card must keep the fixed panel height")
