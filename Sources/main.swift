@@ -557,6 +557,26 @@ struct ProxyAppChoice {
 }
 // Wake can post more than one notification for a single lid/screen burst.
 // Refresh once per burst instead of once per notification.
+// cc-switch is installed as a normal .app; find it by display name so the
+// launcher works regardless of the exact bundle identifier or case.
+struct CCSwitchApp {
+    static func resolve() -> URL? {
+        let fm = FileManager.default
+        for dir in ["/Applications", NSHomeDirectory() + "/Applications"] {
+            guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+            for name in names where name.lowercased().hasSuffix(".app") {
+                let lower = name.lowercased()
+                guard lower.hasPrefix("cc switch") || lower.hasPrefix("cc-switch") else { continue }
+                let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
+                if ProxyAppChoice.valid(url) { return url }
+            }
+        }
+        for id in ["com.farion.cc-switch", "com.ccswitch.app", "com.cc-switch.app"] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return url }
+        }
+        return nil
+    }
+}
 struct RefreshCoalescer {
     let minimumInterval: TimeInterval
     // Explicit initializer: the synthesized memberwise one would inherit the
@@ -1054,46 +1074,66 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: 52))
         let proxy = ProxyAppChoice.resolve()
         let isClash = proxy.map { Bundle(url:$0)?.bundleIdentifier == "io.github.clash-verge-rev.clash-verge-rev" || ProxyAppChoice.name($0).lowercased().hasPrefix("clash") } ?? false
-        let entries: [(String, String, Selector)] = [
-            (L("打开 Codex"), "terminal", #selector(openCodex)),
-            (ProxyAppChoice.resolve().map { T("打开 \(isClash ? "Clash" : ProxyAppChoice.name($0))", "Open \(isClash ? "Clash" : ProxyAppChoice.name($0))") } ?? T("选择应用", "Choose app"), "lock.shield", #selector(openClash))
+        let proxyTitle = proxy.map { T("打开 \(isClash ? "Clash" : ProxyAppChoice.name($0))", "Open \(isClash ? "Clash" : ProxyAppChoice.name($0))") } ?? T("选择应用", "Choose app")
+        let proxyShort = isClash ? "Clash" : T("代理", "Proxy")
+        var entries: [(title: String, short: String, symbol: String, resource: String?, action: Selector)] = [
+            (L("打开 Codex"), "Codex", "terminal", "LauncherCodex", #selector(openCodex))
         ]
+        if showCCSwitchUsage {
+            entries.append((T("打开 cc-switch", "Open cc-switch"), "cc-switch", "switch.2", nil, #selector(openCCSwitch)))
+        }
+        entries.append((proxyTitle, proxyShort, "lock.shield", isClash ? "LauncherClash" : "ProxyNeutral", #selector(openClash)))
+        let threeUp = entries.count == 3
+        let buttonWidth: CGFloat = threeUp ? 96 : 144
+        let gap: CGFloat = threeUp ? 6 : 8
         for (index, entry) in entries.enumerated() {
-            let button = NSButton(title: entry.0, target: self, action: entry.2)
+            let button = NSButton(title: entry.title, target: self, action: entry.action)
             button.bezelStyle = .push
-            if #available(macOS 26.0, *) { button.controlSize = .extraLarge }
+            if threeUp { button.controlSize = .large }
+            else if #available(macOS 26.0, *) { button.controlSize = .extraLarge }
             else { button.controlSize = .large }
             button.isBordered = true
-            button.font = .systemFont(ofSize: 13, weight: .medium)
-            // AppKit's large push bezel may wrap titles despite NSCell.wraps.
-            // Fit the visible title explicitly; preserve the full name in AX and tooltip.
-            let font = button.font!
-            var shortTitle = entry.0
-            while (shortTitle as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 {
-                shortTitle.removeLast()
+            button.font = .systemFont(ofSize: threeUp ? 12 : 13, weight: .medium)
+            if threeUp {
+                // Three buttons share 308 pt. Use the short, language-neutral
+                // label and never apply ellipsis; the full name stays in the
+                // tooltip and accessibility label.
+                button.title = entry.short
+            } else {
+                // AppKit's large push bezel may wrap titles despite NSCell.wraps.
+                // Fit the visible title explicitly; preserve the full name in AX and tooltip.
+                let font = button.font!
+                var shortTitle = entry.title
+                while (shortTitle as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 {
+                    shortTitle.removeLast()
+                }
+                if shortTitle != entry.title {
+                    while ((shortTitle + "…") as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 { shortTitle.removeLast() }
+                    button.title = shortTitle.trimmingCharacters(in:.whitespaces) + "…"
+                }
             }
-            if shortTitle != entry.0 {
-                while ((shortTitle + "…") as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 { shortTitle.removeLast() }
-                button.title = shortTitle.trimmingCharacters(in:.whitespaces) + "…"
-            }
-            let resource = index == 0 ? "LauncherCodex" : (isClash ? "LauncherClash" : "ProxyNeutral")
-            if let iconURL = Bundle.main.url(forResource: resource, withExtension: "svg"), let icon = NSImage(contentsOf: iconURL) {
+            let iconSize: CGFloat = threeUp ? 16 : 20
+            if let resource = entry.resource, let iconURL = Bundle.main.url(forResource: resource, withExtension: "svg"), let icon = NSImage(contentsOf: iconURL) {
                 // Clash source has ~9% inset on each side; normalize visible mark size.
-                let size: CGFloat = index == 1 && isClash ? 24 : 20
+                let size: CGFloat = resource == "LauncherClash" ? (threeUp ? 20 : 24) : iconSize
                 icon.size = NSSize(width: size, height: size)
                 icon.isTemplate = true
                 button.image = icon
             } else {
-                button.image = NSImage(systemSymbolName: index == 0 ? "terminal" : "lock.shield", accessibilityDescription: nil)?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+                var image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: nil)
+                if image == nil && entry.symbol == "switch.2" {
+                    image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
+                }
+                button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: threeUp ? 14 : 18, weight: .regular))
             }
             button.imagePosition = .imageLeading
             button.imageScaling = .scaleProportionallyDown
-            button.frame = NSRect(x: 6 + index * 152, y: 6, width: 144, height: 40)
+            button.frame = NSRect(x: 6 + CGFloat(index) * (buttonWidth + gap), y: 6, width: buttonWidth, height: 40)
             button.cell?.wraps = false
             button.cell?.isScrollable = true
             button.cell?.lineBreakMode = .byTruncatingTail
-            button.toolTip = entry.0
-            button.setAccessibilityLabel(entry.0)
+            button.toolTip = entry.title
+            button.setAccessibilityLabel(entry.title)
             view.addSubview(button)
         }
         return view
@@ -1199,6 +1239,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         NSWorkspace.shared.openApplication(at:url, configuration:config) { _, error in
             DispatchQueue.main.async {
                 if error != nil { self.showLauncherError(T("无法打开所选代理应用，请在设置中重新选择。", "Could not open the proxy app. Choose it again in Settings.")) }
+            }
+        }
+    }
+    @objc func openCCSwitch() {
+        guard let url = CCSwitchApp.resolve() else {
+            showLauncherError(T("未找到 cc-switch，请先安装。", "cc-switch not found. Install it first."))
+            return
+        }
+        popover.performClose(nil)
+        let config = NSWorkspace.OpenConfiguration(); config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+            DispatchQueue.main.async {
+                if error != nil { self.showLauncherError(T("无法打开 cc-switch。", "Could not open cc-switch.")) }
             }
         }
     }
@@ -1425,14 +1478,28 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.usage = usage
     UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
     precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must keep the fixed panel height")
-    UserDefaults.standard.set("deepseek", forKey: "menuQuotaSource")
     UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
     precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
     precondition(fixture.menuQuotaText.contains("65%"))
+    let threeButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
+    precondition(threeButtons.count == 3)
+    precondition(threeButtons.allSatisfy { $0.frame.width == 96 && !$0.title.contains("…") })
+    precondition(threeButtons.contains { $0.title == "cc-switch" && $0.image != nil })
+    for button in threeButtons {
+        let textWidth = (button.title as NSString).size(withAttributes: [.font: button.font!]).width
+        precondition(textWidth <= button.frame.width - 30, "Launcher title must not clip: \(button.title)")
+    }
+    L10n.override = "en"
+    let englishButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
+    precondition(englishButtons.count == 3 && englishButtons.allSatisfy { !$0.title.contains("…") })
+    precondition(englishButtons.contains { $0.title == "cc-switch" })
+    L10n.override = "zh-Hans"
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Placeholder card must keep the fixed panel height")
-    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    let twoButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
+    precondition(twoButtons.count == 2)
+    precondition(twoButtons.allSatisfy { $0.frame.width == 144 })
     precondition(CCSwitchUsageSnapshot.parseBudget("12,5") == 12.5)
     precondition(CCSwitchUsageSnapshot.parseBudget(" 0 ") == 0)
     precondition(CCSwitchUsageSnapshot.parseBudget("-1") == nil)
