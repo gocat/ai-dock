@@ -102,12 +102,10 @@ func fetchQuota(path: String = "/Applications/ChatGPT.app/Contents/Resources/cod
 }
 
 // cc-switch keeps its local usage history in a read-only SQLite database. AI Dock
-// only reads usage aggregates and provider names; provider credentials live in a
+// only reads usage aggregates and app types; provider credentials live in a
 // different column and are never selected, logged or copied.
 struct CCSwitchUsageSnapshot {
-    static let defaultProvider = "DeepSeek"
     var available = false
-    var provider = CCSwitchUsageSnapshot.defaultProvider
     var todayCost: Double?
     var todayInput = 0
     var todayOutput = 0
@@ -119,6 +117,8 @@ struct CCSwitchUsageSnapshot {
     var lastUpdated: Date?
     var insufficientToday = 0
     var weekStart: Date?
+    var providerCount = 0
+    var coversCodex = false
     var note: String?
     var totalTokensToday: Int { todayInput + todayOutput }
     var totalTokensWeek: Int { weekInput + weekOutput }
@@ -169,10 +169,9 @@ enum CCSwitchUsageStore {
         iso.timeZone = calendar.timeZone
         return iso.dateInterval(of: .weekOfYear, for: now)?.start ?? iso.startOfDay(for: now)
     }
-    static func read(provider: String = CCSwitchUsageSnapshot.defaultProvider, now: Date = Date(),
-                     databasePath: URL? = nil, calendar: Calendar = .current) -> CCSwitchUsageSnapshot {
+    static func read(now: Date = Date(), databasePath: URL? = nil,
+                     calendar: Calendar = .current) -> CCSwitchUsageSnapshot {
         var snapshot = CCSwitchUsageSnapshot()
-        snapshot.provider = provider
         snapshot.weekStart = weekStart(now, calendar: calendar)
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
@@ -183,7 +182,7 @@ enum CCSwitchUsageStore {
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 800)
-        guard tableExists(db, "providers"), tableExists(db, "proxy_request_logs") else {
+        guard tableExists(db, "proxy_request_logs") else {
             snapshot.note = L("cc-switch 用量表结构不可用")
             return snapshot
         }
@@ -197,10 +196,11 @@ enum CCSwitchUsageStore {
                SUM(l.total_cost_usd),
                SUM(l.input_tokens),
                SUM(l.output_tokens),
-               COUNT(*)
+               COUNT(*),
+               SUM(CASE WHEN l.app_type = 'codex' THEN 1 ELSE 0 END),
+               COUNT(DISTINCT l.provider_id)
         FROM proxy_request_logs l
-        LEFT JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
-        WHERE (p.name = ?2 COLLATE NOCASE OR l.model LIKE '%deepseek%') AND l.created_at >= ?3
+        WHERE l.created_at >= ?2
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
@@ -209,8 +209,7 @@ enum CCSwitchUsageStore {
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, Int64(calendar.startOfDay(for: now).timeIntervalSince1970))
-        sqlite3_bind_text(stmt, 2, provider, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-        sqlite3_bind_int64(stmt, 3, Int64((snapshot.weekStart ?? now).timeIntervalSince1970))
+        sqlite3_bind_int64(stmt, 2, Int64((snapshot.weekStart ?? now).timeIntervalSince1970))
         guard sqlite3_step(stmt) == SQLITE_ROW else {
             snapshot.note = L("cc-switch 用量查询失败")
             return snapshot
@@ -227,6 +226,8 @@ enum CCSwitchUsageStore {
         snapshot.weekInput = Int(sqlite3_column_int64(stmt, 7))
         snapshot.weekOutput = Int(sqlite3_column_int64(stmt, 8))
         snapshot.weekRequests = Int(sqlite3_column_int64(stmt, 9))
+        snapshot.coversCodex = sqlite3_column_int64(stmt, 10) > 0
+        snapshot.providerCount = Int(sqlite3_column_int64(stmt, 11))
         snapshot.available = true
         return snapshot
     }
@@ -239,6 +240,110 @@ enum CCSwitchUsageStore {
         guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", -1, &stmt, nil) == SQLITE_OK else { return false }
         sqlite3_bind_text(stmt, 1, name, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         return sqlite3_step(stmt) == SQLITE_ROW
+    }
+}
+// Magpie exposes read-only local aggregates. No credentials, request bodies or
+// account identifiers are selected; only numeric totals and the Codex app marker
+// are decoded.
+struct MagpieUsageSnapshot {
+    var available = false
+    var todayCost: Double?
+    var todayInput = 0
+    var todayOutput = 0
+    var todayCacheRead = 0
+    var todayCalls = 0
+    var todayErrors = 0
+    var weekCost: Double?
+    var weekInput = 0
+    var weekOutput = 0
+    var weekCacheRead = 0
+    var weekCalls = 0
+    var weekErrors = 0
+    var coversCodex = false
+    var note: String?
+    var totalTokensToday: Int { todayInput + todayOutput }
+    var totalTokensWeek: Int { weekInput + weekOutput }
+    var todaySpend: Double? { todayCalls == 0 ? 0 : todayCost }
+    var weekSpend: Double? { weekCalls == 0 ? 0 : weekCost }
+    static func decode(today: [String: Any], week: [String: Any]) -> MagpieUsageSnapshot {
+        var snapshot = MagpieUsageSnapshot()
+        let todayTotals = MagpieUsageStore.totals(today)
+        let weekTotals = MagpieUsageStore.totals(week)
+        snapshot.todayCost = todayTotals.cost
+        snapshot.todayInput = todayTotals.input
+        snapshot.todayOutput = todayTotals.output
+        snapshot.todayCacheRead = todayTotals.cacheRead
+        snapshot.todayCalls = todayTotals.calls
+        snapshot.todayErrors = todayTotals.errors
+        snapshot.weekCost = weekTotals.cost
+        snapshot.weekInput = weekTotals.input
+        snapshot.weekOutput = weekTotals.output
+        snapshot.weekCacheRead = weekTotals.cacheRead
+        snapshot.weekCalls = weekTotals.calls
+        snapshot.weekErrors = weekTotals.errors
+        let agents = week["agents"] as? [[String: Any]] ?? []
+        snapshot.coversCodex = agents.contains {
+            (($0["id"] as? String)?.caseInsensitiveCompare("codex") == .orderedSame) && number($0["calls"]).map { $0 > 0 } == true
+        }
+        snapshot.available = true
+        return snapshot
+    }
+    private static func number(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let value = value as? Double, value.isFinite { return value }
+        return nil
+    }
+}
+enum MagpieUsageStore {
+    static let defaultBaseURL = URL(string: "http://127.0.0.1:3425")!
+    static func read(baseURL: URL = defaultBaseURL) -> MagpieUsageSnapshot {
+        guard let today = fetch(period: "today", baseURL: baseURL),
+              let week = fetch(period: "7d", baseURL: baseURL) else {
+            var unavailable = MagpieUsageSnapshot()
+            unavailable.note = L("Magpie 本地用量不可用")
+            return unavailable
+        }
+        return MagpieUsageSnapshot.decode(today: today, week: week)
+    }
+    static func totals(_ payload: [String: Any]) -> (cost: Double?, input: Int, output: Int, cacheRead: Int, calls: Int, errors: Int) {
+        (number(payload["cost"]),
+         Int(number(payload["input"]) ?? 0),
+         Int(number(payload["output"]) ?? 0),
+         Int(number(payload["cache_read"]) ?? 0),
+         Int(number(payload["calls"]) ?? 0),
+         Int(number(payload["errors"]) ?? 0))
+    }
+    private static func number(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber { return number.doubleValue }
+        if let value = value as? Double, value.isFinite { return value }
+        return nil
+    }
+    private static func fetch(period: String, baseURL: URL) -> [String: Any]? {
+        guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/magpie/usage"),
+                                             resolvingAgainstBaseURL: false) else { return nil }
+        components.queryItems = [URLQueryItem(name: "period", value: period)]
+        guard let url = components.url else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.timeoutIntervalForResource = 4
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var result: [String: Any]?
+        let semaphore = DispatchSemaphore(value: 0)
+        session.dataTask(with: URLRequest(url: url)) { data, response, error in
+            if error == nil,
+               let response = response as? HTTPURLResponse,
+               response.statusCode == 200,
+               let data,
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = object
+            }
+            semaphore.signal()
+        }.resume()
+        guard semaphore.wait(timeout: .now() + 4) == .success else { return nil }
+        return result
     }
 }
 // No auth, cookies, local proxy config or session data are used for this probe.
@@ -595,6 +700,16 @@ struct CCSwitchApp {
         NSWorkspace.shared.runningApplications.contains(where: matches)
     }
 }
+struct MagpieApp {
+    static let bundleIdentifier = "com.yetone.magpie"
+    static func matches(_ application: NSRunningApplication) -> Bool {
+        application.bundleIdentifier == bundleIdentifier
+            || application.bundleURL?.lastPathComponent.caseInsensitiveCompare("magpie.app") == .orderedSame
+    }
+    static func isRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains(where: matches)
+    }
+}
 struct RefreshCoalescer {
     let minimumInterval: TimeInterval
     // Explicit initializer: the synthesized memberwise one would inherit the
@@ -608,6 +723,9 @@ struct RefreshCoalescer {
     }
 }
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
+    enum UsageCardKind {
+        case codex, ccSwitch, magpie
+    }
     var status: NSStatusItem!; var timer: Timer?
     // Test instrumentation: how many popover view builds actually happened.
     var panelBuildCount = 0
@@ -623,10 +741,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     var snapshot = QuotaSnapshot(lines: [L("额度读取中…")]); var weeklyRemaining: Double?; var appearanceObserver: NSKeyValueObservation?
     var quota = [L("额度读取中…")], latency: Int?, checked = false, quotaBusy = false, probeBusy = false
     var usage = CCSwitchUsageSnapshot(); var usageBusy = false
+    var magpieUsage = MagpieUsageSnapshot(); var magpieUsageBusy = false
     // Selftests install a deterministic value; production follows the running app.
     var ccSwitchUsageVisibilityOverride: Bool?
+    var magpieUsageVisibilityOverride: Bool?
     private var ccSwitchProcessSource: DispatchSourceProcess?
     private var ccSwitchProcessID: pid_t?
+    private var magpieProcessSource: DispatchSourceProcess?
+    private var magpieProcessID: pid_t?
     var googleLatency: Int?, googleChecked = false, googleBusy = false
     var recentFailures: [Bool] = []; var reminder = FailureReminder(); var launcherError: String?
     private var displayedLamp: LampStyle?
@@ -635,30 +757,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     var monochrome: Bool { UserDefaults.standard.bool(forKey: "monochromeIcon") }
     var threshold: Int { let n = UserDefaults.standard.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
     var showCCSwitchUsage: Bool { ccSwitchUsageVisibilityOverride ?? CCSwitchApp.isRunning() }
-    var ccSwitchProvider: String {
-        UserDefaults.standard.string(forKey: "ccSwitchProvider") ?? CCSwitchUsageSnapshot.defaultProvider
-    }
+    var showMagpieUsage: Bool { magpieUsageVisibilityOverride ?? MagpieApp.isRunning() }
     var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
-    var menuQuotaSource: String { showCCSwitchUsage ? "deepseek" : "codex" }
+    var codexCoveredByUsageSource: Bool {
+        (showCCSwitchUsage && usage.coversCodex) || (showMagpieUsage && magpieUsage.coversCodex)
+    }
+    var usageCards: [UsageCardKind] {
+        var cards: [UsageCardKind] = []
+        if !codexCoveredByUsageSource { cards.append(.codex) }
+        if showCCSwitchUsage { cards.append(.ccSwitch) }
+        if showMagpieUsage { cards.append(.magpie) }
+        return cards
+    }
+    var menuQuotaSource: String {
+        showCCSwitchUsage && usage.available && deepseekWeeklyBudget > 0 ? "ccswitch" : "codex"
+    }
     var menuRemaining: Double? {
-        guard menuQuotaSource == "deepseek" else { return weeklyRemaining }
+        guard menuQuotaSource == "ccswitch" else { return weeklyRemaining }
         guard showCCSwitchUsage else { return nil }
         return usage.budgetRemaining(deepseekWeeklyBudget)
     }
     var menuQuotaText: String {
-        if menuQuotaSource == "deepseek" {
-            guard showCCSwitchUsage else { return L("DeepSeek 用量不可用") }
+        if menuQuotaSource == "ccswitch" {
+            guard showCCSwitchUsage else { return L("cc-switch 用量不可用") }
             if let remaining = usage.budgetRemaining(deepseekWeeklyBudget) {
                 let spent = CCSwitchUsageSnapshot.costText(usage.weekSpend)
                 let budget = CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)
-                return T("DeepSeek 本周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
-                         "DeepSeek weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
+                return T("cc-switch 本周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
+                         "cc-switch weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
             }
             if let cost = usage.weekSpend {
-                return T("DeepSeek 本周已用 \(CCSwitchUsageSnapshot.costText(cost))",
-                         "DeepSeek weekly spend: \(CCSwitchUsageSnapshot.costText(cost))")
+                return T("cc-switch 本周已用 \(CCSwitchUsageSnapshot.costText(cost))",
+                         "cc-switch weekly spend: \(CCSwitchUsageSnapshot.costText(cost))")
             }
-            return L("DeepSeek 用量不可用")
+            return L("cc-switch 用量不可用")
         }
         return weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
     }
@@ -687,14 +819,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
         // Let the system coalesce the periodic wake-ups instead of pinning them.
         timer?.tolerance = 3
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.checkQuota(); self?.checkUsage() }.tolerance = 15
+        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
+            self?.checkQuota(); self?.checkUsage(); self?.checkMagpieUsage()
+        }.tolerance = 15
         // Timers do not fire while asleep, so results are stale right after wake.
         // Refresh once per wake burst; nothing here blocks the sleep notification.
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
-        workspaceCenter.addObserver(self, selector: #selector(ccSwitchApplicationChanged(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
-        workspaceCenter.addObserver(self, selector: #selector(ccSwitchApplicationChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
-        trackRunningCCSwitch()
+        workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        trackRunningUsageApps()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePanel() }
@@ -761,11 +895,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
     }
     func finishPendingManualRefresh() {
-        guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy, !usageBusy else { return }
+        guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy, !usageBusy, !magpieUsageBusy else { return }
         manualRefresh = false
         refreshFinished = Date()
         refreshHadFailure = weeklyRemaining == nil || latency == nil || googleLatency == nil
             || (showCCSwitchUsage && !usage.available)
+            || (showMagpieUsage && !magpieUsage.available)
         let completion = refreshFinished
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self = self, !self.manualRefresh, self.refreshFinished == completion else { return }
@@ -779,10 +914,54 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         popover.contentSize = size
     }
     func installPopoverContent(_ view: NSView, size: NSSize) {
-        setPopoverContentSize(size)
-        popoverContainer.subviews.forEach { $0.removeFromSuperview() }
+        let oldSize = popoverContainer.frame.size
+        let oldViews = popoverContainer.subviews
+        let window = popoverContainer.window
+        let oldWindowFrame = window?.frame
+        let shouldAnimate = popover.isShown && oldSize != size
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldAnimate else {
+            setPopoverContentSize(size)
+            oldViews.forEach { $0.removeFromSuperview() }
+            view.frame = NSRect(origin: .zero, size: size)
+            popoverContainer.addSubview(view)
+            return
+        }
+
+        // Keep the window's top edge fixed while growing or shrinking. The old
+        // content remains top-aligned above the new page and crossfades out.
+        view.alphaValue = 0
         view.frame = NSRect(origin: .zero, size: size)
-        popoverContainer.addSubview(view)
+        if let firstOld = oldViews.first {
+            popoverContainer.addSubview(view, positioned: .below, relativeTo: firstOld)
+        } else {
+            popoverContainer.addSubview(view)
+        }
+        setPopoverContentSize(size)
+        let targetWindowFrame = window?.frame
+        for oldView in oldViews {
+            oldView.setFrameOrigin(NSPoint(x: 0, y: size.height - oldSize.height))
+        }
+        var animations = {
+            self.popoverContainer.subviews.filter { $0 !== view }.forEach { $0.animator().alphaValue = 0 }
+            view.animator().alphaValue = 1
+        }
+        if let window, let oldWindowFrame, let targetWindowFrame, oldWindowFrame != targetWindowFrame {
+            window.setFrame(oldWindowFrame, display: false)
+            animations = {
+                self.popoverContainer.subviews.filter { $0 !== view }.forEach { $0.animator().alphaValue = 0 }
+                view.animator().alphaValue = 1
+                window.animator().setFrame(targetWindowFrame, display: true)
+            }
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            animations()
+        } completionHandler: {
+            oldViews.forEach { $0.removeFromSuperview() }
+            view.alphaValue = 1
+        }
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
         let state = ProbeState.state(checked: checked, latency: latency, threshold: threshold)
@@ -793,7 +972,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         // current. Rebuilding its view tree on every 30 s result was pure churn.
         guard forcePanel || popover.isShown || settingsOpen else { return }
         if settingsOpen {
-            if !forceSettings, popoverContainer.subviews.first?.identifier == NSUserInterfaceItemIdentifier("settings") { return }
+            if !forceSettings, popoverContainer.subviews.contains(where: {
+                $0.identifier == NSUserInterfaceItemIdentifier("settings")
+            }) { return }
             panelBuildCount += 1
             let view = settingsView()
             installPopoverContent(view, size: NSSize(width: 320, height: 292))
@@ -902,16 +1083,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
         _ = text(T("代理应用", "Proxy app"),168,232,136,11)
 
-        _ = text(T("DeepSeek 周预算 (¥)", "DeepSeek weekly budget ($)"),16,68,180,11)
-        let budget = NSTextField(frame:NSRect(x:200,y:66,width:104,height:22))
+        _ = text(T("cc-switch 周预算 (¥)", "cc-switch weekly budget ($)"),16,50,180,11)
+        let budget = NSTextField(frame:NSRect(x:200,y:48,width:104,height:22))
         budget.controlSize = .small
         budget.alignment = .right
         budget.placeholderString = T("未设置", "Not set")
         budget.stringValue = deepseekWeeklyBudget > 0 ? String(format:"%.2f", deepseekWeeklyBudget) : ""
         budget.target=self;budget.action = #selector(setWeeklyBudget(_:))
         budget.cell?.sendsActionOnEndEditing = true
-        budget.toolTip=T("本周花费达到该金额后圆环显示为 0；每周一 00:00 重置", "Ring reaches zero when weekly spend meets this amount; resets Monday 00:00")
-        budget.setAccessibilityLabel(T("DeepSeek 周预算（人民币）", "DeepSeek weekly budget in dollars"))
+        budget.toolTip=T("cc-switch 本周花费达到该金额后圆环显示为 0；每周一 00:00 重置", "Ring reaches zero when cc-switch weekly spend meets this amount; resets Monday 00:00")
+        budget.setAccessibilityLabel(T("cc-switch 周预算（人民币）", "cc-switch weekly budget in dollars"))
         view.addSubview(budget)
 
         let note = loginError ?? (loginStatus == .requiresApproval ? T("请在系统设置的登录项中允许启动", "Allow AI Dock in System Settings > Login Items") : L("自动更新：额度 5 分钟 · 网络状态 30 秒"))
@@ -924,12 +1105,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         return view
     }
     func dashboardView(state: ProbeState) -> NSView {
-        // Only the lower usage card changes the dashboard height. The fixed
-        // Settings page stays tall enough for all controls.
         refreshGlyph.removeFromSuperview()
         refreshGlyph.isHidden = false
-        // Keep 8 pt between the last usage card and the connectivity labels.
-        let height: CGFloat = showCCSwitchUsage ? 242 : 168
+        let cards = usageCards.isEmpty ? [UsageCardKind.codex] : usageCards
+        // 66 pt cards sit 8 pt apart. The lowest starts at 56 pt, leaving the
+        // same 8 pt gap above the connectivity labels for any card count.
+        let height = 168 + CGFloat(max(0, cards.count - 1)) * 74
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -939,44 +1120,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             view.addSubview(field)
             return field
         }
-        let quotaY = height - 112
-        let quotaCard=NSView(frame:NSRect(x:6,y:quotaY,width:296,height:66))
-        quotaCard.identifier = NSUserInterfaceItemIdentifier("codex-quota-card")
-        quotaCard.wantsLayer=true;quotaCard.layer?.cornerRadius=10
-        quotaCard.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
-        view.addSubview(quotaCard)
-        let quotaTitleColor: NSColor = weeklyRemaining == nil ? .secondaryLabelColor : .labelColor
-        _ = label("Codex", 16, height - 78, 180, 13, quotaTitleColor, .semibold)
-        let percentage = label(weeklyRemaining.map { "\(Int(($0 * 100).rounded()))%" } ?? "—", 214, height - 78, 78, 12, .aidockSecondary)
-        percentage.alignment = .right
-        percentage.setAccessibilityLabel(weeklyRemaining.map { T("Codex 本周剩余额度 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 本周额度不可用"))
-        let trackY = quotaY + 31
-        let track = NSView(frame:NSRect(x:18,y:trackY,width:272,height:6))
-        track.wantsLayer = true
-        track.layer?.cornerRadius = 3
-        track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
-        track.layer?.masksToBounds = true
-        track.toolTip = L("Codex 本周剩余额度；不是已用额度")
-        if let remaining = weeklyRemaining {
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * min(1,max(0,remaining)),height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-            track.addSubview(fill)
-        }
-        view.addSubview(track)
-        let quotaDetail = weeklyRemaining == nil
-            ? (quotaBusy ? L("正在读取 Codex 额度…") : (snapshot.displayLines.first ?? L("当前账户未提供周额度")))
-            : Quota.countdown(snapshot.resetsAt)
-        var details = [quotaDetail]
-        if let credits=snapshot.resetCredits { details.append(T("可用重置 \(credits) 次", "Available resets: \(credits)")) }
-        if snapshot.ordinaryUsageAllowed == false { details.insert(L("常规额度暂不可用"),at:0) }
-        let detail = label(details.joined(separator:" · "),16,quotaY,276,10,.aidockSecondary)
-        detail.lineBreakMode = .byTruncatingTail
-        detail.toolTip = details.joined(separator:"\n")
-        detail.setAccessibilityLabel(details.joined(separator:"；"))
 
-        addUsageCard(to: view, y: quotaY - 74, label: { label($0, $1, $2, $3, $4, $5, $6) })
+        for (index, card) in cards.enumerated() {
+            let y = 56 + CGFloat(cards.count - 1 - index) * 74
+            switch card {
+            case .codex:
+                addCodexCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+            case .ccSwitch:
+                addCCSwitchUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+            case .magpie:
+                addMagpieUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+            }
+        }
 
         let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
         for (index, target) in targets.enumerated() {
@@ -1015,15 +1170,56 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
         return view
     }
-    private func addUsageCard(to view: NSView, y: CGFloat, label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        guard showCCSwitchUsage else { return }
+    private func addCodexCard(to view: NSView, y: CGFloat,
+                              label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
+        let quotaCard=NSView(frame:NSRect(x:6,y:y,width:296,height:66))
+        quotaCard.identifier = NSUserInterfaceItemIdentifier("codex-quota-card")
+        quotaCard.wantsLayer=true;quotaCard.layer?.cornerRadius=10
+        quotaCard.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
+        view.addSubview(quotaCard)
+        let quotaTitleColor: NSColor = weeklyRemaining == nil ? .secondaryLabelColor : .labelColor
+        _ = label("Codex", 16, y + 34, 180, 13, quotaTitleColor, .semibold)
+        let percentage = label(weeklyRemaining.map { "\(Int(($0 * 100).rounded()))%" } ?? "—", 214, y + 34, 78, 12, .aidockSecondary, .regular)
+        percentage.alignment = .right
+        percentage.setAccessibilityLabel(weeklyRemaining.map { T("Codex 本周剩余额度 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 本周额度不可用"))
+        let trackY = y + 31
+        let track = NSView(frame:NSRect(x:18,y:trackY,width:272,height:6))
+        track.wantsLayer = true
+        track.layer?.cornerRadius = 3
+        track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+        track.layer?.masksToBounds = true
+        track.toolTip = L("Codex 本周剩余额度；不是已用额度")
+        if let remaining = weeklyRemaining {
+            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * min(1,max(0,remaining)),height:6))
+            fill.wantsLayer = true
+            fill.layer?.cornerRadius = 3
+            fill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            track.addSubview(fill)
+        }
+        view.addSubview(track)
+        let quotaDetail = weeklyRemaining == nil
+            ? (quotaBusy ? L("正在读取 Codex 额度…") : (snapshot.displayLines.first ?? L("当前账户未提供周额度")))
+            : Quota.countdown(snapshot.resetsAt)
+        var details = [quotaDetail]
+        if let credits=snapshot.resetCredits { details.append(T("可用重置 \(credits) 次", "Available resets: \(credits)")) }
+        if snapshot.ordinaryUsageAllowed == false { details.insert(L("常规额度暂不可用"),at:0) }
+        let detail = label(details.joined(separator:" · "),16,y,276,10,.aidockSecondary,.regular)
+        detail.lineBreakMode = .byTruncatingTail
+        detail.toolTip = details.joined(separator:"\n")
+        detail.setAccessibilityLabel(details.joined(separator:"；"))
+    }
+    private func addSourceCard(to view: NSView, identifier: String, y: CGFloat) {
         let card = NSView(frame:NSRect(x:6,y:y,width:296,height:66))
-        card.identifier = NSUserInterfaceItemIdentifier("cc-switch-usage-card")
+        card.identifier = NSUserInterfaceItemIdentifier(identifier)
         card.wantsLayer=true;card.layer?.cornerRadius=10
         card.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
         view.addSubview(card)
+    }
+    private func addCCSwitchUsageCard(to view: NSView, y: CGFloat,
+                                      label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
+        addSourceCard(to: view, identifier: "cc-switch-usage-card", y: y)
         let titleColor: NSColor = usage.available ? .labelColor : .secondaryLabelColor
-        let title = label("\(usage.provider) · cc-switch", 16, y + 34, 180, 13, titleColor, .semibold)
+        let title = label(T("cc-switch · 用量", "cc-switch · usage"), 16, y + 34, 180, 13, titleColor, .semibold)
         title.lineBreakMode = .byTruncatingTail
         let budget = deepseekWeeklyBudget
         let remaining = usage.budgetRemaining(budget)
@@ -1034,13 +1230,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
         value.alignment = .right
         if let remaining = remaining {
-            value.setAccessibilityLabel(T("DeepSeek 本周预算剩余 \(Int((remaining * 100).rounded()))%，本周已用 \(CCSwitchUsageSnapshot.costText(usage.weekSpend))", "DeepSeek weekly budget remaining: \(Int((remaining * 100).rounded()))%"))
+            value.setAccessibilityLabel(T("cc-switch 本周预算剩余 \(Int((remaining * 100).rounded()))%，本周已用 \(CCSwitchUsageSnapshot.costText(usage.weekSpend))", "cc-switch weekly budget remaining: \(Int((remaining * 100).rounded()))%"))
             let track = NSView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
             track.wantsLayer = true
             track.layer?.cornerRadius = 3
             track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             track.layer?.masksToBounds = true
-            track.toolTip = T("DeepSeek 本周预算剩余；数据来自 cc-switch 本地记录", "DeepSeek weekly budget remaining, from cc-switch local usage")
+            track.toolTip = T("cc-switch 本周预算剩余；数据来自本地记录", "cc-switch weekly budget remaining from local usage")
             let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
             fill.wantsLayer = true
             fill.layer?.cornerRadius = 3
@@ -1048,7 +1244,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             track.addSubview(fill)
             view.addSubview(track)
         } else {
-            value.setAccessibilityLabel(T("DeepSeek 今日花费 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "DeepSeek spend today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
+            value.setAccessibilityLabel(T("cc-switch 今日花费 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "cc-switch spend today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
         }
         var parts: [String] = []
         if !usage.available {
@@ -1069,6 +1265,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                          "Today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend)) · input \(usage.todayInput) · output \(usage.todayOutput) · \(usage.todayRequests) requests"))
             tip.append(T("本周：\(CCSwitchUsageSnapshot.costText(usage.weekSpend)) · 输入 \(usage.weekInput) · 输出 \(usage.weekOutput) · \(usage.weekRequests) 次",
                          "This week: \(CCSwitchUsageSnapshot.costText(usage.weekSpend)) · input \(usage.weekInput) · output \(usage.weekOutput) · \(usage.weekRequests) requests"))
+            if usage.providerCount > 0 {
+                tip.append(T("\(usage.providerCount) 个供应商", "\(usage.providerCount) providers"))
+            }
             if let remaining = remaining {
                 tip.append(T("本周预算 \(CCSwitchUsageSnapshot.costText(budget))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
                              "Weekly budget \(CCSwitchUsageSnapshot.costText(budget)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
@@ -1081,6 +1280,52 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                 tip.append(T("今日有 \(usage.insufficientToday) 次 402 余额不足记录", "\(usage.insufficientToday) HTTP 402 insufficient-balance responses today"))
             }
         } else if let note = usage.note {
+            tip.append(note)
+        }
+        detail.toolTip = tip.joined(separator: "\n")
+        detail.setAccessibilityLabel(tip.joined(separator: "；"))
+    }
+    private func addMagpieUsageCard(to view: NSView, y: CGFloat,
+                                    label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
+        addSourceCard(to: view, identifier: "magpie-usage-card", y: y)
+        let titleColor: NSColor = magpieUsage.available ? .labelColor : .secondaryLabelColor
+        let title = label(T("Magpie · 用量", "Magpie · usage"), 16, y + 34, 180, 13, titleColor, .semibold)
+        title.lineBreakMode = .byTruncatingTail
+        let valueText = magpieUsage.available
+            ? CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)
+            : "—"
+        let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
+        value.alignment = .right
+        value.setAccessibilityLabel(T("Magpie 今日花费 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
+                                      "Magpie spend today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+        var parts: [String] = []
+        if !magpieUsage.available {
+            parts.append(magpieUsageBusy ? L("正在读取 Magpie 用量…") : (magpieUsage.note ?? L("Magpie 用量不可用")))
+        } else {
+            parts.append(T("今日 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
+                           "Today \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+            if magpieUsage.totalTokensToday > 0 {
+                parts.append("\(CCSwitchUsageSnapshot.tokenText(magpieUsage.totalTokensToday)) tokens")
+            }
+            if magpieUsage.todayCalls > 0 {
+                parts.append(T("\(magpieUsage.todayCalls) 次", "\(magpieUsage.todayCalls) requests"))
+            }
+            if magpieUsage.todayErrors > 0 {
+                parts.append(T("错误 ×\(magpieUsage.todayErrors)", "errors ×\(magpieUsage.todayErrors)"))
+            }
+        }
+        let detail = label(parts.joined(separator: " · "), 16, y, 276, 10, .aidockSecondary, .regular)
+        detail.lineBreakMode = .byTruncatingTail
+        var tip: [String] = [T("来源：Magpie 本地聚合用量（只读，不含密钥）", "Source: Magpie local usage aggregate (read-only, no credentials)")]
+        if magpieUsage.available {
+            tip.append(T("今日：\(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)) · 输入 \(magpieUsage.todayInput) · 输出 \(magpieUsage.todayOutput) · 缓存读取 \(magpieUsage.todayCacheRead) · \(magpieUsage.todayCalls) 次",
+                         "Today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)) · input \(magpieUsage.todayInput) · output \(magpieUsage.todayOutput) · cache read \(magpieUsage.todayCacheRead) · \(magpieUsage.todayCalls) requests"))
+            tip.append(T("本周：\(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · 输入 \(magpieUsage.weekInput) · 输出 \(magpieUsage.weekOutput) · 缓存读取 \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) 次",
+                         "This week: \(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · input \(magpieUsage.weekInput) · output \(magpieUsage.weekOutput) · cache read \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) requests"))
+            if magpieUsage.todayErrors > 0 {
+                tip.append(T("今日有 \(magpieUsage.todayErrors) 次请求错误", "\(magpieUsage.todayErrors) request errors today"))
+            }
+        } else if let note = magpieUsage.note {
             tip.append(note)
         }
         detail.toolTip = tip.joined(separator: "\n")
@@ -1173,18 +1418,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         if Thread.isMainThread { armWakeRefresh() }
         else { DispatchQueue.main.async { [weak self] in self?.armWakeRefresh() } }
     }
-    @objc func ccSwitchApplicationChanged(_ notification: Notification) {
-        guard let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              CCSwitchApp.matches(application) else { return }
-        if showCCSwitchUsage {
+    @objc func usageApplicationChanged(_ notification: Notification) {
+        guard let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if CCSwitchApp.matches(application), showCCSwitchUsage {
             trackCCSwitch(application)
             checkUsage()
+        } else if MagpieApp.matches(application), showMagpieUsage {
+            trackMagpie(application)
+            checkMagpieUsage()
         }
         refreshMenu(forcePanel: true)
     }
-    private func trackRunningCCSwitch() {
-        guard let application = NSWorkspace.shared.runningApplications.first(where: CCSwitchApp.matches) else { return }
-        trackCCSwitch(application)
+    private func trackRunningUsageApps() {
+        if let application = NSWorkspace.shared.runningApplications.first(where: CCSwitchApp.matches) {
+            trackCCSwitch(application)
+        }
+        if let application = NSWorkspace.shared.runningApplications.first(where: MagpieApp.matches) {
+            trackMagpie(application)
+        }
     }
     private func trackCCSwitch(_ application: NSRunningApplication) {
         guard !application.isTerminated, ccSwitchProcessID != application.processIdentifier else { return }
@@ -1206,28 +1457,59 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         ccSwitchProcessSource = source
         source.resume()
     }
+    private func trackMagpie(_ application: NSRunningApplication) {
+        guard !application.isTerminated, magpieProcessID != application.processIdentifier else { return }
+        magpieProcessSource?.cancel()
+        magpieProcessID = application.processIdentifier
+        let source = DispatchSource.makeProcessSource(identifier: application.processIdentifier, eventMask: .exit, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.magpieProcessSource?.cancel()
+            self.magpieProcessSource = nil
+            self.magpieProcessID = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self, !self.showMagpieUsage else { return }
+                self.magpieUsage = MagpieUsageSnapshot()
+                self.magpieUsageBusy = false
+                self.refreshMenu(forcePanel: true)
+            }
+        }
+        magpieProcessSource = source
+        source.resume()
+    }
     func armWakeRefresh() {
         guard wakeCoalescer.allows() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeGraceSeconds) { [weak self] in
             guard let self = self, !self.manualRefresh else { return }
-            self.checkQuota(); self.checkProxy(); self.checkGoogle(); self.checkUsage()
+            self.checkQuota(); self.checkProxy(); self.checkGoogle(); self.checkUsage(); self.checkMagpieUsage()
         }
     }
     @objc func refresh() {
         guard !manualRefresh else { return }
         refreshFinished = nil
         manualRefresh = true
-        checkQuota(); checkProxy(); checkGoogle(); checkUsage()
+        checkQuota(); checkProxy(); checkGoogle(); checkUsage(); checkMagpieUsage()
         refreshMenu()
     }
     func checkQuota() { guard !quotaBusy else{return};quotaBusy=true
         DispatchQueue.global(qos:.utility).async { let result=fetchQuota();DispatchQueue.main.async { self.snapshot=result;self.quota=result.lines;self.weeklyRemaining=result.weeklyRemaining;self.quotaBusy=false;self.refreshMenu() } }
     }
     func checkUsage() { guard showCCSwitchUsage, !usageBusy else{return};usageBusy=true
-        let provider=ccSwitchProvider
         DispatchQueue.global(qos:.utility).async {
-            let result=CCSwitchUsageStore.read(provider:provider)
+            let result=CCSwitchUsageStore.read()
             DispatchQueue.main.async { self.usage=result;self.usageBusy=false;self.refreshMenu() }
+        }
+    }
+    func checkMagpieUsage() {
+        guard showMagpieUsage, !magpieUsageBusy else { return }
+        magpieUsageBusy = true
+        DispatchQueue.global(qos: .utility).async {
+            let result = MagpieUsageStore.read()
+            DispatchQueue.main.async {
+                self.magpieUsage = result
+                self.magpieUsageBusy = false
+                self.refreshMenu()
+            }
         }
     }
     func checkProxy() { guard !probeBusy else{return};probeBusy=true
@@ -1327,14 +1609,20 @@ if CommandLine.arguments.contains("--self-test") {
     let fixture = App()
     let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    fixture.magpieUsageVisibilityOverride = false
+    fixture.usage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = true
-    precondition(fixture.menuQuotaSource == "deepseek", "Enabling cc-switch usage must default the menu bar to DeepSeek")
+    precondition(fixture.menuQuotaSource == "codex", "Without a cc-switch budget the ring must retain Codex quota")
     fixture.ccSwitchUsageVisibilityOverride = false
     precondition(fixture.menuQuotaSource == "codex")
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
     precondition(settings.frame.size == NSSize(width:320,height:292))
-    precondition(settings.subviews.compactMap { $0 as? NSSwitch }.count == 3, "cc-switch visibility must not be a manual switch")
+    precondition(settings.subviews.compactMap { $0 as? NSSwitch }.count == 3, "usage sources must not expose manual visibility switches")
+    let initialBudgetField = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }!
+    let settingsBranding = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "AI Dock 1.0" }!
+    precondition(initialBudgetField.frame.minY - settingsBranding.frame.maxY <= 30,
+                 "Weekly budget must stay close to the Settings footer")
     precondition(fixture.popoverContainer.frame.size == NSSize(width:320,height:292))
     let savedRemaining = fixture.weeklyRemaining
     fixture.weeklyRemaining = nil
@@ -1513,15 +1801,16 @@ if CommandLine.arguments.contains("--self-test") {
         precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(handle)
     }
-    let usage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: usageDB, calendar: usageCalendar)
+    let usage = CCSwitchUsageStore.read(now: usageNow, databasePath: usageDB, calendar: usageCalendar)
     precondition(usage.available)
-    precondition(abs((usage.todayCost ?? -1) - 0.15) < 0.0001)
-    precondition(usage.todayRequests == 2 && usage.todayInput == 1200 && usage.todayOutput == 600)
-    precondition(usage.weekRequests == 3 && usage.totalTokensWeek == 5800)
-    precondition(abs((usage.weekCost ?? -1) - 0.35) < 0.0001)
+    precondition(abs((usage.todayCost ?? -1) - 5.15) < 0.0001)
+    precondition(usage.todayRequests == 3 && usage.todayInput == 51200 && usage.todayOutput == 50600)
+    precondition(usage.weekRequests == 4 && usage.totalTokensWeek == 105800)
+    precondition(abs((usage.weekCost ?? -1) - 5.35) < 0.0001)
     precondition(usage.insufficientToday == 1)
-    precondition(abs((usage.budgetRemaining(1.0) ?? -1) - 0.65) < 0.0001)
-    precondition(usage.budgetRemaining(0.35) == 0)
+    precondition(usage.providerCount == 2 && usage.coversCodex)
+    precondition(abs((usage.budgetRemaining(10.0) ?? -1) - 0.465) < 0.0001)
+    precondition(usage.budgetRemaining(5.35) == 0)
     precondition(usage.budgetRemaining(0) == nil)
     let emptyUsage = CCSwitchUsageSnapshot(available: true)
     precondition(emptyUsage.todaySpend == 0 && emptyUsage.weekSpend == 0)
@@ -1532,7 +1821,7 @@ if CommandLine.arguments.contains("--self-test") {
     let usageWeekStart = CCSwitchUsageStore.weekStart(usageNow, calendar: usageCalendar)
     precondition(usageCalendar.component(.weekday, from: usageWeekStart) == 2, "Weekly budget must start on Monday")
     precondition(usageCalendar.startOfDay(for: usageWeekStart) == usageWeekStart)
-    let missingUsage = CCSwitchUsageStore.read(provider: "DeepSeek", databasePath: URL(fileURLWithPath: "/nonexistent/aidock-usage.db"), calendar: usageCalendar)
+    let missingUsage = CCSwitchUsageStore.read(databasePath: URL(fileURLWithPath: "/nonexistent/aidock-usage.db"), calendar: usageCalendar)
     precondition(!missingUsage.available && missingUsage.note != nil)
     let oldUsageDB = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("aidock-usage-old-\(UUID().uuidString).db")
     var oldUsageHandle: OpaquePointer?
@@ -1545,19 +1834,20 @@ if CommandLine.arguments.contains("--self-test") {
         precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(handle)
     }
-    let oldUsage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: oldUsageDB, calendar: usageCalendar)
+    let oldUsage = CCSwitchUsageStore.read(now: usageNow, databasePath: oldUsageDB, calendar: usageCalendar)
     precondition(!oldUsage.available, "Old cc-switch schema must degrade instead of returning wrong totals")
     fixture.usage = usage
     fixture.ccSwitchUsageVisibilityOverride = true
+    fixture.magpieUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 298))
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224),
+                 "A source covering Codex should replace the native Codex card")
     let usageDashboard = fixture.dashboardView(state: .normal)
-    precondition(usageDashboard.frame.height == 242, "Usage card layout must include the new connectivity spacing")
+    precondition(usageDashboard.frame.height == 168, "One source usage card must keep the compact height")
     let quotaCard = usageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
     let usageCard = usageDashboard.subviews.first { $0.identifier?.rawValue == "cc-switch-usage-card" }
-    precondition(quotaCard != nil && usageCard != nil)
-    if let quotaCard, let usageCard {
-        precondition(quotaCard.frame.minY - usageCard.frame.maxY == 8, "Usage cards must use doubled spacing")
+    precondition(quotaCard == nil && usageCard != nil, "Codex must hide when cc-switch covers it")
+    if let usageCard {
         let connectivityTitle = usageDashboard.subviews
             .compactMap { $0 as? NSTextField }.first { $0.stringValue == "ChatGPT" }
         precondition(connectivityTitle != nil)
@@ -1566,9 +1856,21 @@ if CommandLine.arguments.contains("--self-test") {
                          "The last usage card must keep 8 pt from connectivity")
         }
     }
-    UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
-    precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
-    precondition(fixture.menuQuotaText.contains("65%"))
+    fixture.usage.coversCodex = false
+    let uncoveredUsageDashboard = fixture.dashboardView(state: .normal)
+    precondition(uncoveredUsageDashboard.frame.height == 242,
+                 "Codex and cc-switch must both remain when the source does not cover Codex")
+    let uncoveredQuotaCard = uncoveredUsageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
+    let uncoveredSourceCard = uncoveredUsageDashboard.subviews.first { $0.identifier?.rawValue == "cc-switch-usage-card" }
+    precondition(uncoveredQuotaCard != nil && uncoveredSourceCard != nil)
+    if let uncoveredQuotaCard, let uncoveredSourceCard {
+        precondition(uncoveredQuotaCard.frame.minY - uncoveredSourceCard.frame.maxY == 8,
+                     "Usage cards must keep 8 pt between them")
+    }
+    fixture.usage = usage
+    UserDefaults.standard.set(10.0, forKey: "deepseekWeeklyBudget")
+    precondition(abs((fixture.menuRemaining ?? -1) - 0.465) < 0.0001)
+    precondition(fixture.menuQuotaText.contains("47%"))
     let threeButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(threeButtons.count == 3)
     precondition(threeButtons.allSatisfy { $0.frame.width == 96 && !$0.title.contains("…") })
@@ -1584,6 +1886,74 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(englishButtons.contains { $0.title == "cc-switch" })
     precondition(englishButtons.contains { $0.title == "Proxy" })
     L10n.override = "zh-Hans"
+    let magpieToday: [String: Any] = [
+        "calls": 4, "errors": 1, "input": 1000, "output": 500,
+        "cache_read": 200, "cost": 0.125
+    ]
+    let magpieWeek: [String: Any] = [
+        "calls": 9, "errors": 2, "input": 4000, "output": 2000,
+        "cache_read": 900, "cost": 0.75,
+        "agents": [
+            ["id": "codex", "calls": 6, "cost": 0.6],
+            ["id": "claude-desktop", "calls": 3, "cost": 0.15]
+        ]
+    ]
+    let magpie = MagpieUsageSnapshot.decode(today: magpieToday, week: magpieWeek)
+    precondition(magpie.available && magpie.coversCodex)
+    precondition(abs((magpie.todaySpend ?? -1) - 0.125) < 0.0001)
+    precondition(abs((magpie.weekSpend ?? -1) - 0.75) < 0.0001)
+    precondition(magpie.totalTokensToday == 1500 && magpie.totalTokensWeek == 6000)
+    fixture.magpieUsage = magpie
+    fixture.magpieUsageVisibilityOverride = true
+    fixture.ccSwitchUsageVisibilityOverride = false
+    fixture.refreshMenu(forcePanel: true)
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224),
+                 "Magpie covering Codex should use one usage card")
+    let magpieOnly = fixture.dashboardView(state: .normal)
+    precondition(magpieOnly.frame.height == 168)
+    precondition(magpieOnly.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
+    precondition(!magpieOnly.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
+    fixture.ccSwitchUsageVisibilityOverride = true
+    fixture.refreshMenu(forcePanel: true)
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 298))
+    let bothSources = fixture.dashboardView(state: .normal)
+    precondition(bothSources.frame.height == 242)
+    precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" })
+    precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
+    fixture.magpieUsage.coversCodex = false
+    fixture.ccSwitchUsageVisibilityOverride = false
+    fixture.refreshMenu(forcePanel: true)
+    let codexAndMagpie = fixture.dashboardView(state: .normal)
+    precondition(codexAndMagpie.frame.height == 242)
+    let codexWithMagpieCard = codexAndMagpie.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
+    let lastMagpieCard = codexAndMagpie.subviews.first { $0.identifier?.rawValue == "magpie-usage-card" }
+    let magpieConnectivityTitle = codexAndMagpie.subviews
+        .compactMap { $0 as? NSTextField }.first { $0.stringValue == "ChatGPT" }
+    precondition(codexWithMagpieCard != nil && lastMagpieCard != nil && magpieConnectivityTitle != nil)
+    if let lastMagpieCard, let magpieConnectivityTitle {
+        precondition(lastMagpieCard.frame.minY - magpieConnectivityTitle.frame.maxY == 8,
+                     "Magpie must keep 8 pt from connectivity")
+    }
+    fixture.usage.coversCodex = false
+    fixture.ccSwitchUsageVisibilityOverride = true
+    fixture.refreshMenu(forcePanel: true)
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 372),
+                 "Three unsuppressed usage cards must expand the popover")
+    let threeCards = fixture.dashboardView(state: .normal)
+    precondition(threeCards.frame.height == 316)
+    precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
+    precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" })
+    precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
+    fixture.ccSwitchUsageVisibilityOverride = false
+    fixture.usage.coversCodex = true
+    fixture.magpieUsage = MagpieUsageSnapshot(note: "offline")
+    let unavailableMagpie = fixture.dashboardView(state: .normal)
+    let unavailableMagpieTitle = unavailableMagpie.subviews.compactMap { $0 as? NSTextField }
+        .first { $0.stringValue.contains("Magpie") }
+    precondition(unavailableMagpieTitle?.textColor?.isEqual(NSColor.secondaryLabelColor) == true,
+                 "Magpie title must be gray when its data is unavailable")
+    fixture.magpieUsage = MagpieUsageSnapshot()
+    fixture.magpieUsageVisibilityOverride = false
     fixture.ccSwitchUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
     precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224))
@@ -1616,7 +1986,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(CCSwitchUsageSnapshot.tokenText(1_500) == "2K")
     try? FileManager.default.removeItem(at: usageDB)
     try? FileManager.default.removeItem(at: oldUsageDB)
-    print("PASS: cc-switch usage aggregation, Monday budget window, missing/old schema fallback, panel sizing")
+    print("PASS: cc-switch + Magpie aggregation, Codex coverage, one-to-three-card sizing, fallbacks and source transitions")
     let cachedError = QuotaSnapshot(lines:[L("未找到 Codex CLI")])
     let savedLanguage = UserDefaults.standard.string(forKey:"language")
     L10n.override = "en"
@@ -1637,6 +2007,7 @@ if CommandLine.arguments.contains("--self-test") {
     }
     precondition(UserDefaults.standard.string(forKey:"language") == savedLanguage)
     fixture.ccSwitchUsageVisibilityOverride = nil
+    fixture.magpieUsageVisibilityOverride = nil
     if let savedBudget = savedBudget { UserDefaults.standard.set(savedBudget, forKey:"deepseekWeeklyBudget") }
     else { UserDefaults.standard.removeObject(forKey:"deepseekWeeklyBudget") }
     L10n.override = nil
@@ -1649,9 +2020,15 @@ if CommandLine.arguments.contains("--self-test") {
     print(fetchQuota().lines.joined(separator:"\n"))
     let usage = CCSwitchUsageStore.read()
     if usage.available {
-        print("cc-switch \(usage.provider): today \(CCSwitchUsageSnapshot.costText(usage.todayCost)), week \(CCSwitchUsageSnapshot.costText(usage.weekCost)), \(usage.todayRequests)/\(usage.weekRequests) requests, 402 today \(usage.insufficientToday)")
+        print("cc-switch: today \(CCSwitchUsageSnapshot.costText(usage.todayCost)), week \(CCSwitchUsageSnapshot.costText(usage.weekCost)), \(usage.todayRequests)/\(usage.weekRequests) requests, covers Codex \(usage.coversCodex)")
     } else {
         print("cc-switch usage unavailable: \(usage.note ?? "unknown")")
+    }
+    let magpie = MagpieUsageStore.read()
+    if magpie.available {
+        print("Magpie: today \(CCSwitchUsageSnapshot.costText(magpie.todayCost)), week \(CCSwitchUsageSnapshot.costText(magpie.weekCost)), \(magpie.todayCalls)/\(magpie.weekCalls) requests, covers Codex \(magpie.coversCodex)")
+    } else {
+        print("Magpie usage unavailable: \(magpie.note ?? "unknown")")
     }
     for target in ProbeTarget.allCases {
         print(probe(target).map { "\(target.name) HTTPS latency: \($0) ms" } ?? "\(target.name) HTTPS probe unavailable")

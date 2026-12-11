@@ -1,3 +1,13 @@
+# December 11 update — build 39 / 1.0.0-rc.18
+
+- Added automatic Magpie usage through its local aggregate API, including today/7-day cost, tokens, calls, errors, and a reliable Codex-agent coverage check.
+- cc-switch now aggregates all local request logs and detects Codex coverage from `app_type=codex`. Active sources that cover Codex replace the standalone Codex card; both source cards remain when both apps run.
+- The dashboard now composes one to three usage cards from actual source coverage, with 8 pt between cards and above the connectivity row. Codex remains visible whenever source data is unavailable or does not cover it.
+- Settings/overview navigation now keeps the top anchor fixed, animates the height transition, and crossfades content. Reduce Motion uses an immediate switch.
+- Moved the cc-switch weekly-budget row closer to the Settings footer and renamed it from the DeepSeek-specific label. The budget field retains focus through background refreshes.
+
+---
+
 # December 11 update — build 38 / 1.0.0-rc.17
 
 - cc-switch usage now follows the app process automatically. The manual visibility switch is gone; the DeepSeek card, cc-switch launcher, and menu-bar source appear while cc-switch is running and collapse when it exits.

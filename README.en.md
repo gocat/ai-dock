@@ -4,9 +4,9 @@
 
 [简体中文](README.md) · English
 
-A native macOS menu bar utility for **Codex weekly quota, DeepSeek usage recorded by cc-switch, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
+A native macOS menu bar utility for **Codex weekly quota, local cc-switch / Magpie usage, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
 
-**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a DeepSeek weekly budget. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
+**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a configured cc-switch weekly budget. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
 
 ## Quick install
 
@@ -45,11 +45,11 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 ## What it does
 
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
-- While cc-switch is running, shows the DeepSeek usage recorded locally by that app: today's estimated cost, tokens, request count, and a Monday-resetting weekly budget. The menu-bar source switches to DeepSeek at the same time and returns to Codex when cc-switch exits.
+- While cc-switch or Magpie is running, shows that source's local aggregate usage. Both cards remain visible when both apps are running. A source that actually covers Codex replaces the standalone Codex card; failures or uncovered sources keep the Codex card visible.
 - Independently measures HTTPS response times to ChatGPT and Google.
 - Opens Codex, cc-switch while that app is running, and a user-selected proxy app; it does not change proxy settings or connect a VPN. With three buttons, launchers use an icon plus a short label (Codex / cc-switch / Proxy) with no ellipsis; the full name stays in the tooltip and accessibility label.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
-- Keeps a compact, content-sized popover with 8 pt between the last usage card and the connectivity row. Reopening it returns to the overview.
+- Keeps a compact, content-sized popover with 8 pt between cards and above the connectivity row. Settings navigation uses a top-anchored size transition and crossfade, or switches instantly with Reduce Motion.
 
 Quota refreshes every 5 minutes; cc-switch usage is re-read on the same cadence, and network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
 
@@ -89,7 +89,7 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 
 Probes use ephemeral URLSession instances without app-supplied credentials or cookies. Response bodies are discarded, not logged. Requests follow system networking and proxy rules; different hosts may take different routes. Reachability does not establish VPN connectivity or Codex session health.
 
-While cc-switch is running, AI Dock opens `~/.cc-switch/cc-switch.db` read-only and aggregates the `proxy_request_logs` table, matching a DeepSeek provider name or any model name containing DeepSeek. It never selects `settings_config` or any credential. Costs are cc-switch's local price estimates, not DeepSeek account balance; a weekly budget remaining value is your configured budget minus this week's estimated spend, not a server quota. If logging is disabled, the reading may stay at its last sync; when cc-switch exits, the usage card and its empty space are hidden.
+AI Dock opens `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_request_logs` while cc-switch runs. It never selects `settings_config` or credentials. While Magpie runs, AI Dock reads only its local aggregate usage endpoints on `127.0.0.1`; it does not read request bodies or accounts. Both costs are local estimates. A source hides the standalone Codex card only when its data explicitly reports Codex usage; failure keeps Codex visible.
 
 Language, latency threshold, monochrome mode, sound, and a bookmark for the selected app are stored locally. Launch at login is opt-in and managed by the system login-item service. The app does not change login credentials or network settings. This describes the app's code, not a complete traffic audit of the Codex CLI or system dependencies.
 
@@ -105,4 +105,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.17` (build 38) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview height follows cc-switch availability and has no placeholder usage card; Settings remains fixed at 320×292 pt.
+Local candidate `1.0.0-rc.18` (build 39) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview composes one to three usage cards from Codex, cc-switch, and Magpie; Settings remains fixed at 320×292 pt.
