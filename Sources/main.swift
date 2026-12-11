@@ -1376,14 +1376,14 @@ if CommandLine.arguments.contains("--self-test") {
     if let handle = usageHandle {
         let sql = """
         CREATE TABLE providers (id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, app_type));
-        CREATE TABLE proxy_request_logs (provider_id TEXT, app_type TEXT, created_at INTEGER, total_cost_usd REAL, input_tokens INTEGER, output_tokens INTEGER, status_code INTEGER);
+        CREATE TABLE proxy_request_logs (provider_id TEXT, app_type TEXT, created_at INTEGER, total_cost_usd REAL, input_tokens INTEGER, output_tokens INTEGER, status_code INTEGER, model TEXT);
         INSERT INTO providers VALUES ('p1','claude-desktop','DeepSeek');
         INSERT INTO providers VALUES ('p2','codex','Other');
-        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday),0.10,1000,500,200);
-        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 3600),0.05,200,100,402);
-        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 2),0.20,3000,1000,200);
-        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 8),9.99,999999,999999,200);
-        INSERT INTO proxy_request_logs VALUES ('p2','codex',\(usageToday),5.00,50000,50000,200);
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday),0.10,1000,500,200,'deepseek-flash');
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 3600),0.05,200,100,402,'deepseek-flash');
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 2),0.20,3000,1000,200,'deepseek-flash');
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 8),9.99,999999,999999,200,'deepseek-flash');
+        INSERT INTO proxy_request_logs VALUES ('p2','codex',\(usageToday),5.00,50000,50000,200,NULL);
         """
         precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(handle)
