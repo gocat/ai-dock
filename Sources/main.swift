@@ -726,6 +726,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             self.refreshMenu()
         }
     }
+    func installPopoverContent(_ view: NSView) {
+        let size = view.frame.size
+        view.frame = NSRect(origin: .zero, size: size)
+        popover.contentSize = size
+        popover.contentViewController?.view = view
+        popover.contentViewController?.view.frame = NSRect(origin: .zero, size: size)
+        popover.contentSize = size
+        // AppKit can resize the content view to the previous popover size while
+        // swapping views. Reapply the target frame after the current layout pass
+        // so a taller Settings page is not clipped at the top.
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self = self, self.popover.isShown, let view = view else { return }
+            let target = view.frame.size
+            if self.popover.contentSize != target { self.popover.contentSize = target }
+            if self.popover.contentViewController?.view.frame.size != target {
+                self.popover.contentViewController?.view.frame = NSRect(origin: .zero, size: target)
+            }
+        }
+    }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
         let state = ProbeState.state(checked: checked, latency: latency, threshold: threshold)
         updateStatusItem(state: state)
@@ -738,12 +757,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             if !forceSettings, popover.contentViewController?.view.identifier == NSUserInterfaceItemIdentifier("settings") { return }
             panelBuildCount += 1
             let view = settingsView()
-            // Set size both before and after swapping the content view: dashboard
-            // and settings now have different heights (292 vs 330 pt), and the
-            // popover otherwise keeps the previous height during the swap.
-            popover.contentSize = view.frame.size
-            popover.contentViewController?.view = view
-            popover.contentSize = view.frame.size
+            installPopoverContent(view)
             return
         }
         panelBuildCount += 1
@@ -757,9 +771,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let launchers = launcherView()
         launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
         root.addSubview(launchers)
-        popover.contentSize = root.frame.size
-        popover.contentViewController?.view = root
-        popover.contentSize = root.frame.size
+        installPopoverContent(root)
     }
     @objc func togglePanel() {
         if popover.isShown { popover.performClose(nil); return }
@@ -900,6 +912,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
     func dashboardView(state: ProbeState) -> NSView {
         let usageVisible = showCCSwitchUsage
+        // The refresh button is reused across rebuilds. Detach it first so a
+        // previous dashboard that is still being replaced cannot keep it hidden.
+        refreshGlyph.removeFromSuperview()
+        refreshGlyph.isHidden = false
         let usageCardHeight: CGFloat = usageVisible ? 70 : 0
         let height:CGFloat = 166 + usageCardHeight
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
