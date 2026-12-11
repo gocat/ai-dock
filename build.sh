@@ -25,7 +25,7 @@ import plistlib,sys
 info={'CFBundleExecutable':'CodexCompanion','CFBundleIdentifier':sys.argv[2],
       'CFBundleName':'AI Dock','CFBundleDisplayName':'AI Dock','CFBundleIconFile':'Companion',
       'CFBundlePackageType':'APPL','LSApplicationCategoryType':'public.app-category.utilities',
-      'CFBundleVersion':'37','CFBundleShortVersionString':'1.0.0-rc.16','LSMinimumSystemVersion':'14.0',
+      'CFBundleVersion':'38','CFBundleShortVersionString':'1.0.0-rc.17','LSMinimumSystemVersion':'14.0',
       'LSUIElement':True,'NSHighResolutionCapable':True,'AIDockCommit':sys.argv[3]}
 with open(sys.argv[1],'wb') as f:plistlib.dump(info,f)
 PY

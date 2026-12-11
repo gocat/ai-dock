@@ -1,3 +1,13 @@
+# December 11 update — build 38 / 1.0.0-rc.17
+
+- cc-switch usage now follows the app process automatically. The manual visibility switch is gone; the DeepSeek card, cc-switch launcher, and menu-bar source appear while cc-switch is running and collapse when it exits.
+- The dashboard height now follows its content. Without cc-switch, the empty placeholder card and its unused vertical space are removed; the last usage card keeps 8 pt from the connectivity row, and Settings remains 320×292 pt for its full control set.
+- Background refreshes no longer rebuild an open Settings page, so the budget field keeps its focus and insertion point. Committing a budget updates the menu bar without replacing the field.
+- Codex and DeepSeek usage-card titles turn gray when their corresponding data is unavailable. The usage cards use 8 pt between them, and cost units follow the interface language (`¥` / `$`).
+- The Settings threshold and weekly-budget rows now use the same vertical rhythm as the rows above them.
+
+---
+
 # December 11 update — build 37 / 1.0.0-rc.16
 
 - Fixed 320×292 pt panel for both the overview and Settings. A persistent container view swaps only its child, so opening Settings cannot leave content offset to the bottom-left or add an unclickable blank band.

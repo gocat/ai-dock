@@ -2,6 +2,16 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 38 / 1.0.0-rc.17: automatic cc-switch visibility and adaptive overview
+
+Local `build.sh` compiled and ad-hoc signed the app; every self-test group passed. New assertions cover the collapsed 224 pt overview root without cc-switch, the expanded 298 pt layout with the usage card, 8 pt spacing above the connectivity row and between usage cards, no placeholder card, automatic menu-bar source, localized `¥` / `$`, unavailable-title colors, and Settings refreshes that preserve the existing view and budget field.
+
+Live macOS QA: launched and quit cc-switch while AI Dock was open. The popover resized without waiting for the 30-second network timer, and the menu-bar description switched from DeepSeek budget to Codex quota immediately. The no-usage overview was visually checked with its empty lower area removed. Settings remained at the full 320×292 pt content size.
+
+The open Settings page previously rebuilt on every background data refresh because the guard checked the popover container instead of its child view. It now returns early when the existing Settings view is present; committing the budget updates the menu bar without replacing the text field. This removes the periodic focus/insertion-point reset that made the budget field appear locked.
+
+Still pending: an extended real keyboard edit with the system IME, light/dark visual comparison for the adaptive height, and the separate Magpie usage integration. Magpie was confirmed to expose a local `GET /v1/magpie/usage?period=today|7d` endpoint suitable for read-only aggregation, but the product choice between replacing cc-switch data with Magpie and displaying both sources has not been made.
+
 ## Build 37 / 1.0.0-rc.16: fixed layout and cc-switch launcher
 
 macOS CI passed on `macos-26`: `build.sh` compiled, ad-hoc signed, and every self-test group passed. New assertions cover the fixed 320×292 container, two-versus-three launcher layouts, no ellipsis in three-up titles, text width fit, a non-nil cc-switch icon, and the bilingual short label.
