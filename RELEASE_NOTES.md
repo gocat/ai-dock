@@ -3,8 +3,10 @@
 - Added automatic Magpie usage through its local aggregate API, including today/7-day cost, tokens, calls, errors, and a reliable Codex-agent coverage check.
 - cc-switch now aggregates all local request logs and detects Codex coverage from `app_type=codex`. Active sources that cover Codex replace the standalone Codex card; both source cards remain when both apps run.
 - The dashboard now composes one to three usage cards from actual source coverage, with 8 pt between cards and above the connectivity row. Codex remains visible whenever source data is unavailable or does not cover it.
+- The bottom launcher row now follows running apps: Codex, cc-switch, Magpie, and the selected proxy appear only while they are running. Four entries use a compact two-row layout; when the proxy is stopped, the ChatGPT / Google connectivity area is removed.
+- The configured weekly budget is shared by every active usage source and the menu-bar arc follows their combined weekly spend. A source that covers Codex naturally includes Codex spend; missing source prices are never treated as zero.
 - Settings/overview navigation now keeps the top anchor fixed, animates the height transition, and crossfades content. Reduce Motion uses an immediate switch.
-- Moved the cc-switch weekly-budget row closer to the Settings footer and renamed it from the DeepSeek-specific label. The budget field retains focus through background refreshes.
+- Compacted Settings to 320×250 pt so the shared-budget row uses the same 25 pt rhythm as neighboring controls and sits closer to the footer. The budget field no longer takes focus or draws a focus ring by default; clicking outside finishes editing.
 
 ---
 

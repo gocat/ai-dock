@@ -4,13 +4,13 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 39 / 1.0.0-rc.18: Magpie, source-aware cards, transition polish
 
-Local `build.sh` compiled and ad-hoc signed the app; every self-test group passed. New assertions cover Magpie today/7-day parsing, Codex coverage from both `agents[].id=codex` and cc-switch `app_type=codex`, one-to-three-card height calculation, both sources displayed together, source failure not hiding Codex, gray unavailable titles, card spacing, budget/footer spacing, and Settings focus preservation.
+Local `build.sh` compiled and ad-hoc signed the app; every self-test group passed. New assertions cover Magpie today/7-day parsing, Codex coverage from both `agents[].id=codex` and cc-switch `app_type=codex`, one-to-three-card height calculation, both sources displayed together, source failure not hiding Codex, gray unavailable titles, card spacing, combined weekly spend, one-to-four-running-app launcher layouts, proxy-off connectivity collapse, compact Settings row rhythm, and the non-focusing budget field.
 
-Live macOS QA used the running local Magpie aggregate endpoint and the real cc-switch SQLite database. With Magpie only, the overview showed one Magpie card. Launching cc-switch added its card, kept Magpie, and still hid the standalone Codex card because both sources reported Codex coverage. Quitting cc-switch removed that card and returned to the compact one-card layout. The settings budget field retained keyboard focus after more than 30 seconds of background refreshes.
+Live source checks used the running local Magpie aggregate endpoint and the real cc-switch SQLite database. Earlier process-transition QA confirmed that launching cc-switch added its card, kept Magpie, and still hid the standalone Codex card because both sources reported Codex coverage; quitting cc-switch returned to the compact one-card layout. The final runtime-state check had ChatGPT and Magpie running while Clash Verge was stopped, exercising the proxy-off branch. Direct screenshot automation of the menu-bar accessory was unavailable in the final pass, so visual acceptance of the exact two-row and proxy-off renders remains pending.
 
 The Magpie integration decodes only aggregated numeric fields and agent IDs. It does not read accounts, provider keys, request bodies, cookies, or gateway credentials. `/quotas` currently exposes WorkBuddy credits and DeepSeek balance but no Codex weekly quota, so the menu-bar arc falls back to the existing Codex quota unless a cc-switch budget is available.
 
-Still pending: long-duration IME editing, light/dark visual comparison of every one-to-three-card combination, Magpie endpoint/version compatibility beyond the currently installed build, and hardware lid-close/wake validation.
+Still pending: direct visual inspection of every one-to-four-button and proxy-off combination, long-duration IME editing and outside-click commit on the budget field, light/dark visual comparison of every card combination, Magpie endpoint/version compatibility beyond the currently installed build, and hardware lid-close/wake validation.
 
 ## Build 38 / 1.0.0-rc.17: automatic cc-switch visibility and adaptive overview
 

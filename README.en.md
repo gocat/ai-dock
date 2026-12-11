@@ -6,7 +6,7 @@
 
 A native macOS menu bar utility for **Codex weekly quota, local cc-switch / Magpie usage, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
 
-**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a configured cc-switch weekly budget. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
+**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a shared weekly budget across active local usage sources. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
 
 ## Quick install
 
@@ -46,8 +46,9 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
 - While cc-switch or Magpie is running, shows that source's local aggregate usage. Both cards remain visible when both apps are running. A source that actually covers Codex replaces the standalone Codex card; failures or uncovered sources keep the Codex card visible.
-- Independently measures HTTPS response times to ChatGPT and Google.
-- Opens Codex, cc-switch while that app is running, and a user-selected proxy app; it does not change proxy settings or connect a VPN. With three buttons, launchers use an icon plus a short label (Codex / cc-switch / Proxy) with no ellipsis; the full name stays in the tooltip and accessibility label.
+- Uses one weekly budget across every active usage source. If a source covers Codex, its Codex spend is already part of that source total; otherwise the budget reflects the available services rather than inventing a native Codex dollar amount.
+- Independently measures HTTPS response times to ChatGPT and Google while the selected proxy app is running. The connectivity row disappears when that app exits.
+- Opens Codex, cc-switch, Magpie, and the selected proxy app only while they are running; it does not change proxy settings or connect a VPN. Launchers use an icon plus a short label, with four entries arranged in two rows so names stay readable. Full names remain in tooltips and accessibility labels.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
 - Keeps a compact, content-sized popover with 8 pt between cards and above the connectivity row. Settings navigation uses a top-anchored size transition and crossfade, or switches instantly with Reduce Motion.
 
@@ -105,4 +106,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.18` (build 39) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview composes one to three usage cards from Codex, cc-switch, and Magpie; Settings remains fixed at 320×292 pt.
+Local candidate `1.0.0-rc.18` (build 39) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. The overview composes one to three usage cards and only shows launchers for running apps; Settings uses a compact 320×250 pt layout and the budget field does not take focus by default.

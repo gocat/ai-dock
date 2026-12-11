@@ -331,6 +331,7 @@ enum MagpieUsageStore {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
         var result: [String: Any]?
+        let lock = NSLock()
         let semaphore = DispatchSemaphore(value: 0)
         session.dataTask(with: URLRequest(url: url)) { data, response, error in
             if error == nil,
@@ -338,11 +339,15 @@ enum MagpieUsageStore {
                response.statusCode == 200,
                let data,
                let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                lock.lock()
                 result = object
+                lock.unlock()
             }
             semaphore.signal()
         }.resume()
         guard semaphore.wait(timeout: .now() + 4) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
         return result
     }
 }
@@ -660,6 +665,38 @@ struct ProxyAppChoice {
         url.pathExtension.lowercased() == "app" && Bundle(url:url)?.executableURL.map { FileManager.default.isExecutableFile(atPath:$0.path) } == true
     }
     static func name(_ url:URL) -> String { FileManager.default.displayName(atPath:url.path).replacingOccurrences(of:".app",with:"") }
+    static func matches(_ application: NSRunningApplication) -> Bool {
+        guard let expected = resolve()?.standardizedFileURL else { return false }
+        if application.bundleURL?.standardizedFileURL == expected { return true }
+        if let bundleID = Bundle(url: expected)?.bundleIdentifier,
+           application.bundleIdentifier == bundleID { return true }
+        let applicationName = application.bundleURL?.deletingPathExtension().lastPathComponent
+        return applicationName?.caseInsensitiveCompare(expected.deletingPathExtension().lastPathComponent) == .orderedSame
+    }
+    static func isRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains(where: matches)
+    }
+}
+struct CodexApp {
+    static let bundleIdentifiers = ["com.openai.codex"]
+    static func resolve() -> URL? {
+        let candidates = [
+            URL(fileURLWithPath: "/Applications/ChatGPT.app"),
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/ChatGPT.app"),
+        ]
+        if let installed = candidates.first(where: ProxyAppChoice.valid) { return installed }
+        return bundleIdentifiers.lazy.compactMap {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0)
+        }.first
+    }
+    static func matches(_ application: NSRunningApplication) -> Bool {
+        if bundleIdentifiers.contains(application.bundleIdentifier ?? "") { return true }
+        guard let expected = resolve()?.standardizedFileURL else { return false }
+        return application.bundleURL?.standardizedFileURL == expected
+    }
+    static func isRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains(where: matches)
+    }
 }
 // Wake can post more than one notification for a single lid/screen burst.
 // Refresh once per burst instead of once per notification.
@@ -702,6 +739,14 @@ struct CCSwitchApp {
 }
 struct MagpieApp {
     static let bundleIdentifier = "com.yetone.magpie"
+    static func resolve() -> URL? {
+        let candidates = [
+            URL(fileURLWithPath: "/Applications/magpie.app"),
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Applications/magpie.app"),
+        ]
+        if let installed = candidates.first(where: ProxyAppChoice.valid) { return installed }
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+    }
     static func matches(_ application: NSRunningApplication) -> Bool {
         application.bundleIdentifier == bundleIdentifier
             || application.bundleURL?.lastPathComponent.caseInsensitiveCompare("magpie.app") == .orderedSame
@@ -745,6 +790,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     // Selftests install a deterministic value; production follows the running app.
     var ccSwitchUsageVisibilityOverride: Bool?
     var magpieUsageVisibilityOverride: Bool?
+    var codexRunningOverride: Bool?
+    var proxyRunningOverride: Bool?
+    private weak var budgetField: NSTextField?
+    private var settingsClickMonitor: Any?
     private var ccSwitchProcessSource: DispatchSourceProcess?
     private var ccSwitchProcessID: pid_t?
     private var magpieProcessSource: DispatchSourceProcess?
@@ -756,6 +805,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     private var lampAnimationRunning = false
     var monochrome: Bool { UserDefaults.standard.bool(forKey: "monochromeIcon") }
     var threshold: Int { let n = UserDefaults.standard.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
+    var codexRunning: Bool { codexRunningOverride ?? CodexApp.isRunning() }
+    var proxyRunning: Bool { proxyRunningOverride ?? ProxyAppChoice.isRunning() }
     var showCCSwitchUsage: Bool { ccSwitchUsageVisibilityOverride ?? CCSwitchApp.isRunning() }
     var showMagpieUsage: Bool { magpieUsageVisibilityOverride ?? MagpieApp.isRunning() }
     var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
@@ -769,28 +820,38 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         if showMagpieUsage { cards.append(.magpie) }
         return cards
     }
+    var combinedWeeklySpend: Double? {
+        var spends: [Double] = []
+        if showCCSwitchUsage {
+            guard let spend = usage.weekSpend, spend.isFinite else { return nil }
+            spends.append(spend)
+        }
+        if showMagpieUsage {
+            guard let spend = magpieUsage.weekSpend, spend.isFinite else { return nil }
+            spends.append(spend)
+        }
+        guard !spends.isEmpty else { return nil }
+        return spends.reduce(0, +)
+    }
+    var sharedBudgetRemaining: Double? {
+        guard deepseekWeeklyBudget > 0, let spend = combinedWeeklySpend else { return nil }
+        return max(0, min(1, (deepseekWeeklyBudget - spend) / deepseekWeeklyBudget))
+    }
     var menuQuotaSource: String {
-        showCCSwitchUsage && usage.available && deepseekWeeklyBudget > 0 ? "ccswitch" : "codex"
+        sharedBudgetRemaining == nil ? "codex" : "budget"
     }
     var menuRemaining: Double? {
-        guard menuQuotaSource == "ccswitch" else { return weeklyRemaining }
-        guard showCCSwitchUsage else { return nil }
-        return usage.budgetRemaining(deepseekWeeklyBudget)
+        menuQuotaSource == "budget" ? sharedBudgetRemaining : weeklyRemaining
     }
     var menuQuotaText: String {
-        if menuQuotaSource == "ccswitch" {
-            guard showCCSwitchUsage else { return L("cc-switch 用量不可用") }
-            if let remaining = usage.budgetRemaining(deepseekWeeklyBudget) {
-                let spent = CCSwitchUsageSnapshot.costText(usage.weekSpend)
+        if menuQuotaSource == "budget" {
+            if let remaining = sharedBudgetRemaining {
+                let spent = CCSwitchUsageSnapshot.costText(combinedWeeklySpend)
                 let budget = CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)
-                return T("cc-switch 本周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
-                         "cc-switch weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
+                return T("共享周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
+                         "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
             }
-            if let cost = usage.weekSpend {
-                return T("cc-switch 本周已用 \(CCSwitchUsageSnapshot.costText(cost))",
-                         "cc-switch weekly spend: \(CCSwitchUsageSnapshot.costText(cost))")
-            }
-            return L("cc-switch 用量不可用")
+            return L("共享周预算用量不可用")
         }
         return weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
     }
@@ -829,6 +890,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         trackRunningUsageApps()
+        installSettingsClickMonitor()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePanel() }
@@ -838,7 +900,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     func updateStatusItem(state: ProbeState) {
         guard let button = status?.button else { return }
         let weeklyText = menuQuotaText
-        let probeText = checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败") : L("ChatGPT HTTPS 探测尚未完成")
+        let probeText = !proxyRunning ? L("代理应用未运行，未检测连通性")
+            : checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败")
+            : L("ChatGPT HTTPS 探测尚未完成")
         button.title = ""
         let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         let previousLamp = displayedLamp
@@ -858,7 +922,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         }
         button.imagePosition = .imageOnly
-        let description = "\(weeklyText); \(probeText); \(probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
+        let googleText = probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)
+        let description = proxyRunning
+            ? "\(weeklyText); \(probeText); \(googleText). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
+            : "\(weeklyText); \(probeText)"
         button.toolTip = description
         button.setAccessibilityLabel(description)
     }
@@ -898,7 +965,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy, !usageBusy, !magpieUsageBusy else { return }
         manualRefresh = false
         refreshFinished = Date()
-        refreshHadFailure = weeklyRemaining == nil || latency == nil || googleLatency == nil
+        refreshHadFailure = weeklyRemaining == nil
+            || (proxyRunning && (latency == nil || googleLatency == nil))
             || (showCCSwitchUsage && !usage.available)
             || (showMagpieUsage && !magpieUsage.available)
         let completion = refreshFinished
@@ -964,7 +1032,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
-        let state = ProbeState.state(checked: checked, latency: latency, threshold: threshold)
+        let state = proxyRunning
+            ? ProbeState.state(checked: checked, latency: latency, threshold: threshold)
+            : ProbeState.unknown
         updateStatusItem(state: state)
         finishPendingManualRefresh()
         refreshGlyph.update(manualRefresh ? .running : refreshFinished != nil ? (refreshHadFailure ? .failure : .success) : .idle)
@@ -977,21 +1047,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }) { return }
             panelBuildCount += 1
             let view = settingsView()
-            installPopoverContent(view, size: NSSize(width: 320, height: 292))
+            installPopoverContent(view, size: NSSize(width: 320, height: 250))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.settingsOpen else { return }
+                self.popoverContainer.window?.makeFirstResponder(nil)
+            }
             return
         }
         panelBuildCount += 1
         let dashboard = dashboardView(state: state)
-        let rootSize = NSSize(width: 320, height: dashboard.frame.height + 56)
-        let root = NSView(frame: NSRect(origin: .zero, size: rootSize))
-        dashboard.setFrameOrigin(NSPoint(x: 6, y: 56))
-        root.addSubview(dashboard)
-        let line = NSBox(frame: NSRect(x: 12, y: 58, width: 296, height: 1))
-        line.boxType = .separator
-        root.addSubview(line)
         let launchers = launcherView()
-        launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
-        root.addSubview(launchers)
+        let hasLaunchers = !launchers.subviews.isEmpty
+        let launcherHeight = launchers.frame.height
+        let rootSize = NSSize(width: 320, height: dashboard.frame.height + (hasLaunchers ? launcherHeight + 4 : 0))
+        let root = NSView(frame: NSRect(origin: .zero, size: rootSize))
+        dashboard.setFrameOrigin(NSPoint(x: 6, y: hasLaunchers ? launcherHeight + 4 : 0))
+        root.addSubview(dashboard)
+        if hasLaunchers {
+            let line = NSBox(frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1))
+            line.boxType = .separator
+            root.addSubview(line)
+            launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
+            root.addSubview(launchers)
+        }
         installPopoverContent(root, size: rootSize)
     }
     @objc func togglePanel() {
@@ -1004,9 +1082,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             popover.contentViewController?.view.window?.makeKey()
         }
     }
-    func popoverDidClose(_ notification: Notification) { settingsOpen = false }
+    func popoverDidClose(_ notification: Notification) {
+        popoverContainer.window?.makeFirstResponder(nil)
+        settingsOpen = false
+    }
     @objc func openSettings(_ sender: NSButton) { settingsOpen = true; refreshMenu() }
-    @objc func closeSettings() { settingsOpen = false; refreshMenu() }
+    @objc func closeSettings() {
+        popoverContainer.window?.makeFirstResponder(nil)
+        settingsOpen = false
+        refreshMenu()
+    }
     @objc func setThresholdChoice(_ sender: NSSegmentedControl) {
         let choices = [1000,2000,3000,5000]
         guard choices.indices.contains(sender.selectedSegment) else { return }
@@ -1035,7 +1120,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         refreshMenu(forceSettings:true)
     }
     func settingsView() -> NSView {
-        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:292))
+        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:250))
         view.identifier=NSUserInterfaceItemIdentifier("settings")
         func text(_ title:String,_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ size:CGFloat = 12)->NSTextField {
             let label=NSTextField(labelWithString:title)
@@ -1043,13 +1128,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             label.frame=NSRect(x:x,y:y,width:width,height:18)
             view.addSubview(label);return label
         }
-        let title=text(L("设置"),48,257,190,14)
+        let title=text(L("设置"),48,215,190,14)
         title.font = .systemFont(ofSize:14,weight:.semibold)
-        let back = RefreshGlyphButton(frame:NSRect(x:12,y:250,width:32,height:32))
+        let back = RefreshGlyphButton(frame:NSRect(x:12,y:208,width:32,height:32))
         back.fixedSymbol="chevron.left";back.target=self;back.action = #selector(closeSettings)
         back.toolTip=L("返回首页");back.setAccessibilityLabel(L("返回首页"));view.addSubview(back)
-        _ = text(L("语言"),16,232,136,11)
-        let language = NSPopUpButton(frame:NSRect(x:16,y:209,width:136,height:22),pullsDown:false)
+        _ = text(L("语言"),16,190,136,11)
+        let language = NSPopUpButton(frame:NSRect(x:16,y:167,width:136,height:22),pullsDown:false)
         language.controlSize = .small
         language.addItems(withTitles:[L("跟随系统"), "简体中文", "English"])
         language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:UserDefaults.standard.string(forKey:"language") ?? "system") ?? 0)
@@ -1065,34 +1150,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             toggle.setAccessibilityLabel(title);view.addSubview(toggle)
         }
         let loginStatus = SMAppService.mainApp.status
-        toggleRow(T("开机启动", "Launch at login"),184,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
-        toggleRow(L("单色菜单栏图标"),159,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(T("故障提示音", "Failure alert sound"),134,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
-        _ = text(L("超过多久算偏慢"),16,99,108)
+        toggleRow(T("开机启动", "Launch at login"),142,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
+        toggleRow(L("单色菜单栏图标"),117,monochrome ? .on : .off,#selector(toggleMonochrome))
+        toggleRow(T("故障提示音", "Failure alert sound"),92,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
+        _ = text(L("超过多久算偏慢"),16,57,108)
         let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
-        choices.frame=NSRect(x:128,y:99,width:176,height:20)
+        choices.frame=NSRect(x:128,y:57,width:176,height:20)
         choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
         choices.setAccessibilityLabel(L("延迟超过所选时间时显示偏慢"))
         choices.toolTip=L("仅改变偏慢状态标识，不触发弹窗提醒");view.addSubview(choices)
         let proxy = NSButton(title:ProxyAppChoice.resolve().map { ProxyAppChoice.name($0) } ?? T("选择应用…", "Choose app…"),target:self,action:#selector(chooseProxy))
         proxy.bezelStyle = .rounded;proxy.controlSize = .small;proxy.font = .systemFont(ofSize:11)
-        proxy.frame=NSRect(x:168,y:209,width:136,height:22)
+        proxy.frame=NSRect(x:168,y:167,width:136,height:22)
         proxy.cell?.lineBreakMode = .byTruncatingTail
         proxy.toolTip=T("选择要打开的代理应用（不控制连接）", "Choose a proxy app to open; does not control connections")
         proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
-        _ = text(T("代理应用", "Proxy app"),168,232,136,11)
+        _ = text(T("代理应用", "Proxy app"),168,190,136,11)
 
-        _ = text(T("cc-switch 周预算 (¥)", "cc-switch weekly budget ($)"),16,50,180,11)
-        let budget = NSTextField(frame:NSRect(x:200,y:48,width:104,height:22))
+        _ = text(T("周预算 (¥)", "Weekly budget ($)"),16,33,180,11)
+        let budget = NSTextField(frame:NSRect(x:200,y:31,width:104,height:22))
         budget.controlSize = .small
         budget.alignment = .right
+        budget.focusRingType = .none
         budget.placeholderString = T("未设置", "Not set")
         budget.stringValue = deepseekWeeklyBudget > 0 ? String(format:"%.2f", deepseekWeeklyBudget) : ""
         budget.target=self;budget.action = #selector(setWeeklyBudget(_:))
         budget.cell?.sendsActionOnEndEditing = true
-        budget.toolTip=T("cc-switch 本周花费达到该金额后圆环显示为 0；每周一 00:00 重置", "Ring reaches zero when cc-switch weekly spend meets this amount; resets Monday 00:00")
-        budget.setAccessibilityLabel(T("cc-switch 周预算（人民币）", "cc-switch weekly budget in dollars"))
+        budget.toolTip=T("所有活跃用量来源共用此预算；合计花费达到该金额后圆环显示为 0，每周一 00:00 重置", "All active usage sources share this budget; the ring reaches zero when combined spend meets it, resetting Monday 00:00")
+        budget.setAccessibilityLabel(T("共享周预算（人民币）", "Shared weekly budget in dollars"))
+        budgetField = budget
         view.addSubview(budget)
 
         let note = loginError ?? (loginStatus == .requiresApproval ? T("请在系统设置的登录项中允许启动", "Allow AI Dock in System Settings > Login Items") : L("自动更新：额度 5 分钟 · 网络状态 30 秒"))
@@ -1108,9 +1195,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         refreshGlyph.removeFromSuperview()
         refreshGlyph.isHidden = false
         let cards = usageCards.isEmpty ? [UsageCardKind.codex] : usageCards
-        // 66 pt cards sit 8 pt apart. The lowest starts at 56 pt, leaving the
-        // same 8 pt gap above the connectivity labels for any card count.
-        let height = 168 + CGFloat(max(0, cards.count - 1)) * 74
+        // 66 pt cards sit 8 pt apart. With connectivity visible, the lowest
+        // starts at 56 pt; otherwise it sits 8 pt above the popover edge.
+        let baseCardY: CGFloat = proxyRunning ? 56 : 8
+        let baseHeight: CGFloat = proxyRunning ? 168 : 126
+        let height = baseHeight + CGFloat(max(0, cards.count - 1)) * 74
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -1122,7 +1211,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
 
         for (index, card) in cards.enumerated() {
-            let y = 56 + CGFloat(cards.count - 1 - index) * 74
+            let y = baseCardY + CGFloat(cards.count - 1 - index) * 74
             switch card {
             case .codex:
                 addCodexCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
@@ -1133,19 +1222,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
         }
 
-        let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
-        for (index, target) in targets.enumerated() {
-            let x = CGFloat(6 + index * 152)
-            let current = ProbeState.state(checked: target.1, latency: target.2, threshold: threshold)
-            _ = label(target.0, x, 24, 144, 11, .aidockSecondary, .medium)
-            let swatch = NSView(frame: NSRect(x: x + 3, y: 19, width: 7, height: 14))
-            swatch.wantsLayer = true
-            swatch.layer?.cornerRadius = 3.5
-            swatch.layer?.backgroundColor = current.color.cgColor
-            view.addSubview(swatch)
-            let value = target.3 ? L("检测中…") : !target.1 ? L("等待检测") : target.2.map { "\($0) ms · \($0 > threshold ? L("偏慢") : L("正常"))" } ?? L("— · 未连通")
-            let result = label(value, x + 15, 9, 129, 12)
-            result.toolTip = L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。")
+        if proxyRunning {
+            let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
+            for (index, target) in targets.enumerated() {
+                let x = CGFloat(6 + index * 152)
+                let current = ProbeState.state(checked: target.1, latency: target.2, threshold: threshold)
+                _ = label(target.0, x, 24, 144, 11, .aidockSecondary, .medium)
+                let swatch = NSView(frame: NSRect(x: x + 3, y: 19, width: 7, height: 14))
+                swatch.wantsLayer = true
+                swatch.layer?.cornerRadius = 3.5
+                swatch.layer?.backgroundColor = current.color.cgColor
+                view.addSubview(swatch)
+                let value = target.3 ? L("检测中…") : !target.1 ? L("等待检测") : target.2.map { "\($0) ms · \($0 > threshold ? L("偏慢") : L("正常"))" } ?? L("— · 未连通")
+                let result = label(value, x + 15, 9, 129, 12)
+                result.toolTip = L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。")
+            }
         }
 
         let actions: [(String, String, Selector)] = [
@@ -1222,7 +1313,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let title = label(T("cc-switch · 用量", "cc-switch · usage"), 16, y + 34, 180, 13, titleColor, .semibold)
         title.lineBreakMode = .byTruncatingTail
         let budget = deepseekWeeklyBudget
-        let remaining = usage.budgetRemaining(budget)
+        let remaining = sharedBudgetRemaining
         let valueText: String
         if let remaining = remaining { valueText = "\(Int((remaining * 100).rounded()))%" }
         else if usage.available { valueText = CCSwitchUsageSnapshot.costText(usage.todaySpend) }
@@ -1230,13 +1321,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
         value.alignment = .right
         if let remaining = remaining {
-            value.setAccessibilityLabel(T("cc-switch 本周预算剩余 \(Int((remaining * 100).rounded()))%，本周已用 \(CCSwitchUsageSnapshot.costText(usage.weekSpend))", "cc-switch weekly budget remaining: \(Int((remaining * 100).rounded()))%"))
+            value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))", "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
             let track = NSView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
             track.wantsLayer = true
             track.layer?.cornerRadius = 3
             track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
             track.layer?.masksToBounds = true
-            track.toolTip = T("cc-switch 本周预算剩余；数据来自本地记录", "cc-switch weekly budget remaining from local usage")
+            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
             let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
             fill.wantsLayer = true
             fill.layer?.cornerRadius = 3
@@ -1269,8 +1360,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                 tip.append(T("\(usage.providerCount) 个供应商", "\(usage.providerCount) providers"))
             }
             if let remaining = remaining {
-                tip.append(T("本周预算 \(CCSwitchUsageSnapshot.costText(budget))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
-                             "Weekly budget \(CCSwitchUsageSnapshot.costText(budget)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
+                tip.append(T("共享周预算 \(CCSwitchUsageSnapshot.costText(budget))，所有来源合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
+                             "Shared weekly budget \(CCSwitchUsageSnapshot.costText(budget)), combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
             }
             if let last = usage.lastUpdated {
                 let formatter = DateFormatter(); formatter.dateFormat = "M/d HH:mm"
@@ -1296,8 +1387,26 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             : "—"
         let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
         value.alignment = .right
-        value.setAccessibilityLabel(T("Magpie 今日花费 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
-                                      "Magpie spend today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+        if let remaining = sharedBudgetRemaining {
+            value.stringValue = "\(Int((remaining * 100).rounded()))%"
+            value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))",
+                                          "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
+            let track = NSView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
+            track.wantsLayer = true
+            track.layer?.cornerRadius = 3
+            track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            track.layer?.masksToBounds = true
+            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
+            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
+            fill.wantsLayer = true
+            fill.layer?.cornerRadius = 3
+            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
+            track.addSubview(fill)
+            view.addSubview(track)
+        } else {
+            value.setAccessibilityLabel(T("Magpie 今日花费 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
+                                          "Magpie spend today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+        }
         var parts: [String] = []
         if !magpieUsage.available {
             parts.append(magpieUsageBusy ? L("正在读取 Magpie 用量…") : (magpieUsage.note ?? L("Magpie 用量不可用")))
@@ -1322,6 +1431,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                          "Today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)) · input \(magpieUsage.todayInput) · output \(magpieUsage.todayOutput) · cache read \(magpieUsage.todayCacheRead) · \(magpieUsage.todayCalls) requests"))
             tip.append(T("本周：\(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · 输入 \(magpieUsage.weekInput) · 输出 \(magpieUsage.weekOutput) · 缓存读取 \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) 次",
                          "This week: \(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · input \(magpieUsage.weekInput) · output \(magpieUsage.weekOutput) · cache read \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) requests"))
+            if let remaining = sharedBudgetRemaining {
+                tip.append(T("共享周预算 \(CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget))，所有来源合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
+                             "Shared weekly budget \(CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)), combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
+            }
             if magpieUsage.todayErrors > 0 {
                 tip.append(T("今日有 \(magpieUsage.todayErrors) 次请求错误", "\(magpieUsage.todayErrors) request errors today"))
             }
@@ -1332,54 +1445,42 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         detail.setAccessibilityLabel(tip.joined(separator: "；"))
     }
     func launcherView() -> NSView {
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: 52))
         let proxy = ProxyAppChoice.resolve()
         let isClash = proxy.map { Bundle(url:$0)?.bundleIdentifier == "io.github.clash-verge-rev.clash-verge-rev" || ProxyAppChoice.name($0).lowercased().hasPrefix("clash") } ?? false
         let proxyTitle = proxy.map { T("打开 \(isClash ? "Clash" : ProxyAppChoice.name($0))", "Open \(isClash ? "Clash" : ProxyAppChoice.name($0))") } ?? T("选择应用", "Choose app")
-        // The three-up row uses a generic, localized proxy label so every app
-        // has the same compact treatment. Keep the legacy Clash label in the
-        // two-up row.
-        let proxyShort = !showCCSwitchUsage && isClash ? "Clash" : T("代理", "Proxy")
-        var entries: [(title: String, short: String, symbol: String, resource: String?, action: Selector)] = [
-            (L("打开 Codex"), "Codex", "terminal", "LauncherCodex", #selector(openCodex))
-        ]
+        let proxyShort = isClash ? "Clash" : T("代理", "Proxy")
+        var entries: [(title: String, short: String, symbol: String, resource: String?, action: Selector)] = []
+        if codexRunning {
+            entries.append((L("打开 Codex"), "Codex", "terminal", "LauncherCodex", #selector(openCodex)))
+        }
         if showCCSwitchUsage {
             entries.append((T("打开 cc-switch", "Open cc-switch"), "cc-switch", "switch.2", nil, #selector(openCCSwitch)))
         }
-        entries.append((proxyTitle, proxyShort, "lock.shield", isClash ? "LauncherClash" : "ProxyNeutral", #selector(openClash)))
-        let threeUp = entries.count == 3
-        let buttonWidth: CGFloat = threeUp ? 96 : 144
-        let gap: CGFloat = threeUp ? 6 : 8
+        if showMagpieUsage {
+            entries.append((T("打开 Magpie", "Open Magpie"), "Magpie", "chart.bar.xaxis", nil, #selector(openMagpie)))
+        }
+        if proxyRunning {
+            let compactProxyShort = entries.count + 1 >= 3 ? T("代理", "Proxy") : proxyShort
+            entries.append((proxyTitle, compactProxyShort, "lock.shield", isClash ? "LauncherClash" : "ProxyNeutral", #selector(openClash)))
+        }
+        let rows = entries.count > 3 ? 2 : 1
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: rows == 2 ? 96 : 52))
+        let buttonWidth: CGFloat = entries.count == 1 ? 296 : entries.count == 3 ? 96 : 144
+        let gap: CGFloat = entries.count == 3 ? 6 : 8
+        let compact = entries.count >= 3
         for (index, entry) in entries.enumerated() {
             let button = NSButton(title: entry.title, target: self, action: entry.action)
             button.bezelStyle = .push
-            if threeUp { button.controlSize = .large }
+            if compact { button.controlSize = .large }
             else if #available(macOS 26.0, *) { button.controlSize = .extraLarge }
             else { button.controlSize = .large }
             button.isBordered = true
-            button.font = .systemFont(ofSize: threeUp ? 12 : 13, weight: .medium)
-            if threeUp {
-                // Three buttons share 308 pt. Use the short label and never
-                // apply ellipsis; the full name stays in the tooltip and
-                // accessibility label.
-                button.title = entry.short
-            } else {
-                // AppKit's large push bezel may wrap titles despite NSCell.wraps.
-                // Fit the visible title explicitly; preserve the full name in AX and tooltip.
-                let font = button.font!
-                var shortTitle = entry.title
-                while (shortTitle as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 {
-                    shortTitle.removeLast()
-                }
-                if shortTitle != entry.title {
-                    while ((shortTitle + "…") as NSString).size(withAttributes:[.font:font]).width > 82 && shortTitle.count > 1 { shortTitle.removeLast() }
-                    button.title = shortTitle.trimmingCharacters(in:.whitespaces) + "…"
-                }
-            }
-            let iconSize: CGFloat = threeUp ? 16 : 20
+            button.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+            button.title = entry.short
+            let iconSize: CGFloat = compact ? 16 : 20
             if let resource = entry.resource, let iconURL = Bundle.main.url(forResource: resource, withExtension: "svg"), let icon = NSImage(contentsOf: iconURL) {
                 // Clash source has ~9% inset on each side; normalize visible mark size.
-                let size: CGFloat = resource == "LauncherClash" ? (threeUp ? 20 : 24) : iconSize
+                let size: CGFloat = resource == "LauncherClash" ? (compact ? 20 : 24) : iconSize
                 icon.size = NSSize(width: size, height: size)
                 icon.isTemplate = true
                 button.image = icon
@@ -1388,11 +1489,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
                 if image == nil && entry.symbol == "switch.2" {
                     image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
                 }
-                button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: threeUp ? 14 : 18, weight: .regular))
+                button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: compact ? 14 : 18, weight: .regular))
             }
             button.imagePosition = .imageLeading
             button.imageScaling = .scaleProportionallyDown
-            button.frame = NSRect(x: 6 + CGFloat(index) * (buttonWidth + gap), y: 6, width: buttonWidth, height: 40)
+            let column = rows == 2 ? index % 2 : index
+            let row = rows == 2 ? index / 2 : 0
+            button.frame = NSRect(x: 6 + CGFloat(column) * (buttonWidth + gap),
+                                  y: rows == 2 && row == 0 ? 50 : 6,
+                                  width: buttonWidth, height: 40)
             button.cell?.wraps = false
             button.cell?.isScrollable = true
             button.cell?.lineBreakMode = .byTruncatingTail
@@ -1427,7 +1532,31 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             trackMagpie(application)
             checkMagpieUsage()
         }
+        if ProxyAppChoice.matches(application) {
+            if application.isTerminated {
+                latency = nil
+                googleLatency = nil
+                checked = false
+                googleChecked = false
+                recentFailures = []
+            } else {
+                checkProxy()
+                checkGoogle()
+            }
+        }
         refreshMenu(forcePanel: true)
+    }
+    private func installSettingsClickMonitor() {
+        guard settingsClickMonitor == nil else { return }
+        settingsClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.settingsOpen, event.window === self.popoverContainer.window else { return event }
+            if let budget = self.budgetField, budget.window === event.window {
+                let point = budget.convert(event.locationInWindow, from: nil)
+                if budget.bounds.contains(point) { return event }
+            }
+            event.window?.makeFirstResponder(nil)
+            return event
+        }
     }
     private func trackRunningUsageApps() {
         if let application = NSWorkspace.shared.runningApplications.first(where: CCSwitchApp.matches) {
@@ -1512,7 +1641,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
         }
     }
-    func checkProxy() { guard !probeBusy else{return};probeBusy=true
+    func checkProxy() {
+        guard proxyRunning else {
+            checked = false; latency = nil; probeBusy = false
+            refreshMenu()
+            return
+        }
+        guard !probeBusy else{return};probeBusy=true
         DispatchQueue.global(qos:.utility).async { let value=probe();DispatchQueue.main.async {
             self.latency=value;self.checked=true;self.probeBusy=false
             self.recentFailures.append(value == nil);self.recentFailures=Array(self.recentFailures.suffix(10))
@@ -1528,6 +1663,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         } }
     }
     func checkGoogle() {
+        guard proxyRunning else {
+            googleChecked = false; googleLatency = nil; googleBusy = false
+            refreshMenu()
+            return
+        }
         guard !googleBusy else { return }
         googleBusy = true
         DispatchQueue.global(qos: .utility).async {
@@ -1589,6 +1729,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
         }
     }
+    @objc func openMagpie() {
+        guard let url = MagpieApp.resolve() else {
+            showLauncherError(T("未找到 Magpie，请先安装。", "Magpie not found. Install it first."))
+            return
+        }
+        popover.performClose(nil)
+        let config = NSWorkspace.OpenConfiguration(); config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
+            DispatchQueue.main.async {
+                if error != nil { self.showLauncherError(T("无法打开 Magpie。", "Could not open Magpie.")) }
+            }
+        }
+    }
     @objc func quit() {
         popover.performClose(nil)
         let alert = NSAlert()
@@ -1610,6 +1763,8 @@ if CommandLine.arguments.contains("--self-test") {
     let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
     fixture.magpieUsageVisibilityOverride = false
+    fixture.codexRunningOverride = true
+    fixture.proxyRunningOverride = true
     fixture.usage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = true
     precondition(fixture.menuQuotaSource == "codex", "Without a cc-switch budget the ring must retain Codex quota")
@@ -1617,12 +1772,17 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(fixture.menuQuotaSource == "codex")
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
-    precondition(settings.frame.size == NSSize(width:320,height:292))
+    precondition(settings.frame.size == NSSize(width:320,height:250))
     precondition(settings.subviews.compactMap { $0 as? NSSwitch }.count == 3, "usage sources must not expose manual visibility switches")
     let initialBudgetField = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }!
     let settingsBranding = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "AI Dock 1.0" }!
-    precondition(initialBudgetField.frame.minY - settingsBranding.frame.maxY <= 30,
+    let thresholdControl = settings.subviews.compactMap { $0 as? NSSegmentedControl }.first!
+    precondition(abs(thresholdControl.frame.midY - initialBudgetField.frame.midY - 25) < 0.5,
+                 "Budget and threshold rows must use the same 25 pt rhythm as Settings")
+    precondition(initialBudgetField.frame.minY - settingsBranding.frame.maxY <= 12,
                  "Weekly budget must stay close to the Settings footer")
+    precondition(initialBudgetField.focusRingType == .none,
+                 "Budget field must not draw a default focus ring before or after clicking")
     precondition(fixture.popoverContainer.frame.size == NSSize(width:320,height:292))
     let savedRemaining = fixture.weeklyRemaining
     fixture.weeklyRemaining = nil
@@ -1637,7 +1797,8 @@ if CommandLine.arguments.contains("--self-test") {
                  "Codex title must return to primary color when quota is available")
     fixture.weeklyRemaining = savedRemaining
     precondition(fixture.dashboardView(state:.normal).frame.height == 168)
-    precondition(fixture.dashboardView(state:.normal).frame.height + 56 == 224, "Dashboard must collapse when the usage card is hidden")
+    precondition(fixture.dashboardView(state:.normal).frame.height + fixture.launcherView().frame.height + 4 == 224,
+                 "Dashboard must collapse when the usage card is hidden")
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
     precondition(fixture.dashboardView(state:.normal).frame.height == 168)
     fixture.settingsOpen=true
@@ -1661,9 +1822,10 @@ if CommandLine.arguments.contains("--self-test") {
     let back=settings.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("返回首页") }!
     // The popover is top-anchored, so a taller Settings page keeps Back at the
     // same on-screen position even though its frame y is larger.
-    let rootHeight = dashboard.frame.height + 56
+    let dashboardOriginY = fixture.launcherView().frame.height + 4
+    let rootHeight = dashboard.frame.height + dashboardOriginY
     let backTopGap = settings.frame.height - back.frame.maxY
-    let gearTopGap = rootHeight - (gear.frame.maxY + 56)
+    let gearTopGap = rootHeight - (gear.frame.maxY + dashboardOriginY)
     precondition(abs(backTopGap - gearTopGap) < 0.5, "Back must share the on-screen Settings hit target")
     precondition(back.frame.minX == gear.frame.minX + 6, "Back must share the Settings horizontal inset")
     let timedStart=ProcessInfo.processInfo.systemUptime
@@ -1688,7 +1850,7 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.settingsOpen = true
     fixture.refreshMenu()
     precondition(fixture.panelBuildCount == buildsBefore + 2, "Settings must still build while on screen")
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 292))
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 250))
     fixture.refreshMenu()
     precondition(fixture.panelBuildCount == buildsBefore + 2, "Background refreshes must preserve the Settings view and text focus")
     let budgetField = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }
@@ -1913,13 +2075,26 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(magpieOnly.frame.height == 168)
     precondition(magpieOnly.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
     precondition(!magpieOnly.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
+    precondition(abs((fixture.combinedWeeklySpend ?? -1) - 0.75) < 0.0001)
+    precondition(abs((fixture.sharedBudgetRemaining ?? -1) - 0.925) < 0.0001)
+    precondition(fixture.menuQuotaSource == "budget" && fixture.menuQuotaText.contains("93%"))
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 298))
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 342))
     let bothSources = fixture.dashboardView(state: .normal)
     precondition(bothSources.frame.height == 242)
     precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" })
     precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
+    precondition(abs((fixture.combinedWeeklySpend ?? -1) - 6.10) < 0.0001,
+                 "One shared budget must sum all active usage sources")
+    precondition(abs((fixture.sharedBudgetRemaining ?? -1) - 0.39) < 0.0001)
+    precondition(fixture.menuQuotaSource == "budget" && fixture.menuQuotaText.contains("39%"))
+    let fourButtons = fixture.launcherView()
+    let fourLaunchers = fourButtons.subviews.compactMap { $0 as? NSButton }
+    precondition(fourLaunchers.count == 4 && fourButtons.frame.height == 96,
+                 "Four running apps must use a two-row launcher without clipping")
+    precondition(fourLaunchers.allSatisfy { $0.frame.width == 144 && !$0.title.contains("…") })
+    precondition(fourLaunchers.contains { $0.title == "Magpie" })
     fixture.magpieUsage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
@@ -1937,7 +2112,7 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.usage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 372),
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 416),
                  "Three unsuppressed usage cards must expand the popover")
     let threeCards = fixture.dashboardView(state: .normal)
     precondition(threeCards.frame.height == 316)
@@ -1955,20 +2130,24 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.magpieUsage = MagpieUsageSnapshot()
     fixture.magpieUsageVisibilityOverride = false
     fixture.ccSwitchUsageVisibilityOverride = false
+    fixture.codexRunningOverride = false
+    fixture.proxyRunningOverride = false
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224))
+    precondition(fixture.launcherView().subviews.isEmpty, "Stopped apps must not leave launcher buttons")
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 126),
+                 "Without a running app or proxy, the overview must collapse to its content")
     let hiddenUsageDashboard = fixture.dashboardView(state: .normal)
-    precondition(hiddenUsageDashboard.frame.height == 168, "Hidden usage must collapse the dashboard")
+    precondition(hiddenUsageDashboard.frame.height == 126, "Hidden usage and connectivity must collapse the dashboard")
     precondition(!hiddenUsageDashboard.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" },
                  "Disabled cc-switch usage must not render a placeholder card")
     let collapsedQuotaCard = hiddenUsageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
     let collapsedConnectivityTitle = hiddenUsageDashboard.subviews
         .compactMap { $0 as? NSTextField }.first { $0.stringValue == "ChatGPT" }
-    precondition(collapsedQuotaCard != nil && collapsedConnectivityTitle != nil)
-    if let collapsedQuotaCard, let collapsedConnectivityTitle {
-        precondition(collapsedQuotaCard.frame.minY - collapsedConnectivityTitle.frame.maxY == 8,
-                     "The remaining usage card must keep 8 pt from connectivity")
-    }
+    precondition(collapsedQuotaCard?.frame.minY == 8 && collapsedConnectivityTitle == nil,
+                 "The last card must use the freed connectivity space")
+    fixture.codexRunningOverride = true
+    fixture.proxyRunningOverride = true
+    fixture.refreshMenu(forcePanel: true)
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
     let twoButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(twoButtons.count == 2)
@@ -1998,7 +2177,7 @@ if CommandLine.arguments.contains("--self-test") {
     for language in ["en", "zh-Hans"] {
         L10n.override = language
         let settings = fixture.settingsView()
-        precondition(settings.frame.size == NSSize(width:320,height:292))
+        precondition(settings.frame.size == NSSize(width:320,height:250))
         precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
         for field in settings.subviews.compactMap({ $0 as? NSTextField }) {
             precondition(field.attributedStringValue.size().width <= field.frame.width + 1, "Settings text overflow: " + field.stringValue)
@@ -2008,6 +2187,8 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(UserDefaults.standard.string(forKey:"language") == savedLanguage)
     fixture.ccSwitchUsageVisibilityOverride = nil
     fixture.magpieUsageVisibilityOverride = nil
+    fixture.codexRunningOverride = nil
+    fixture.proxyRunningOverride = nil
     if let savedBudget = savedBudget { UserDefaults.standard.set(savedBudget, forKey:"deepseekWeeklyBudget") }
     else { UserDefaults.standard.removeObject(forKey:"deepseekWeeklyBudget") }
     L10n.override = nil
