@@ -427,7 +427,14 @@ final class RefreshGlyphButton: NSButton {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { glyph.removeAllAnimations() }
-        else { update(phase) }
+        else {
+            // The same button instance is reused across dashboard and settings
+            // rebuilds. Force a fresh raster when it is attached to a new window
+            // so a detached render cannot leave a blank toolbar slot.
+            renderedAppearance = nil
+            renderedScale = 0
+            update(phase)
+        }
     }
     var isSpinning: Bool { glyph.animation(forKey:"rotation") != nil }
     func hasFixedRotationCenter()->Bool {
@@ -589,7 +596,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         UserDefaults.standard.string(forKey: "ccSwitchProvider") ?? CCSwitchUsageSnapshot.defaultProvider
     }
     var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
-    var menuQuotaSource: String { UserDefaults.standard.string(forKey: "menuQuotaSource") ?? "codex" }
+    var menuQuotaSource: String {
+        if let value = UserDefaults.standard.string(forKey: "menuQuotaSource") { return value }
+        return showCCSwitchUsage ? "deepseek" : "codex"
+    }
     var menuRemaining: Double? {
         guard menuQuotaSource == "deepseek" else { return weeklyRemaining }
         guard showCCSwitchUsage else { return nil }
@@ -783,8 +793,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         refreshMenu(forceSettings:true)
     }
     @objc func toggleCCSwitchUsage() {
-        UserDefaults.standard.set(!showCCSwitchUsage, forKey: "showCCSwitchUsage")
-        if showCCSwitchUsage { checkUsage() }
+        let enable = !showCCSwitchUsage
+        UserDefaults.standard.set(enable, forKey: "showCCSwitchUsage")
+        UserDefaults.standard.set(enable ? "deepseek" : "codex", forKey: "menuQuotaSource")
+        if enable { checkUsage() }
         refreshMenu(forceSettings:true)
     }
     @objc func setWeeklyBudget(_ sender: NSTextField) {
@@ -955,9 +967,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             if index == 0 {
                 refreshGlyph.target = self; refreshGlyph.action = action.2
                 refreshGlyph.frame = NSRect(x:238,y:Int(height)-42,width:32,height:32)
+                view.addSubview(refreshGlyph)
                 let phase: RefreshGlyphButton.Phase = manualRefresh ? .running : refreshFinished != nil ? (refreshHadFailure ? .failure : .success) : .idle
                 refreshGlyph.update(phase)
-                view.addSubview(refreshGlyph)
                 continue
             }
             let button = RefreshGlyphButton(frame:NSRect(x:index == 1 ? 270 : 6,y:Int(height)-42,width:32,height:32))
@@ -1212,6 +1224,12 @@ if CommandLine.arguments.contains("--self-test") {
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    UserDefaults.standard.removeObject(forKey: "menuQuotaSource")
+    UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
+    precondition(fixture.menuQuotaSource == "deepseek", "Enabling cc-switch usage must default the menu bar to DeepSeek")
+    UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
+    precondition(fixture.menuQuotaSource == "codex")
+    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
     precondition(settings.frame.size == NSSize(width:320,height:330))

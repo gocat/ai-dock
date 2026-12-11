@@ -45,7 +45,7 @@ Open Settings and use the labeled Language menu on the left: **System**, **ç®€ä½
 ## What it does
 
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
-- Optionally shows the DeepSeek usage recorded locally by cc-switch: today's estimated cost, tokens, request count, and a Monday-resetting weekly budget.
+- Optionally shows the DeepSeek usage recorded locally by cc-switch: today's estimated cost, tokens, request count, and a Monday-resetting weekly budget. Enabling it also switches the menu-bar source to DeepSeek; disabling it returns to Codex.
 - Independently measures HTTPS response times to ChatGPT and Google.
 - Opens Codex and a user-selected proxy app; it does not change proxy settings or connect a VPN.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
