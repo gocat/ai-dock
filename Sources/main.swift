@@ -878,6 +878,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let branding=text("AI Dock 1.0",240,3,64,9)
         branding.alignment = .right;branding.textColor = .secondaryLabelColor
         branding.toolTip = "AI Dock " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0")
+            + " · " + (Bundle.main.object(forInfoDictionaryKey:"AIDockCommit") as? String ?? "dev")
         return view
     }
     func dashboardView(state: ProbeState) -> NSView {
@@ -1468,6 +1469,9 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: cached error localization, English countdown/status, bilingual settings fit, unchanged user language preference")
 
 } else if CommandLine.arguments.contains("--diagnose") {
+    let version = Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0"
+    let commit = Bundle.main.object(forInfoDictionaryKey:"AIDockCommit") as? String ?? "dev"
+    print("AI Dock \(version) · \(commit)")
     print(fetchQuota().lines.joined(separator:"\n"))
     let usage = CCSwitchUsageStore.read()
     if usage.available {

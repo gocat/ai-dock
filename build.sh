@@ -19,13 +19,14 @@ if [[ "$mode" == local-icons ]]; then
   cp Resources/CodexMono.svg Resources/ClashMono.svg "$app/Contents/Resources/"
 fi
 swiftc -swift-version 5 -O -target "${arch}-apple-macos14.0" -module-cache-path build/module-cache -framework AppKit -Xlinker -lsqlite3 Sources/main.swift Sources/Localization.swift -o "$app/Contents/MacOS/CodexCompanion"
-python3 - "$app/Contents/Info.plist" "$bundle_id" <<'PY'
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+python3 - "$app/Contents/Info.plist" "$bundle_id" "$commit" <<'PY'
 import plistlib,sys
 info={'CFBundleExecutable':'CodexCompanion','CFBundleIdentifier':sys.argv[2],
       'CFBundleName':'AI Dock','CFBundleDisplayName':'AI Dock','CFBundleIconFile':'Companion',
       'CFBundlePackageType':'APPL','LSApplicationCategoryType':'public.app-category.utilities',
       'CFBundleVersion':'36','CFBundleShortVersionString':'1.0.0-rc.15','LSMinimumSystemVersion':'14.0',
-      'LSUIElement':True,'NSHighResolutionCapable':True}
+      'LSUIElement':True,'NSHighResolutionCapable':True,'AIDockCommit':sys.argv[3]}
 with open(sys.argv[1],'wb') as f:plistlib.dump(info,f)
 PY
 # Sign outside the repository. In synced or file-provider-managed folders the
