@@ -1389,7 +1389,7 @@ if CommandLine.arguments.contains("--self-test") {
         sqlite3_close(handle)
     }
     let usage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: usageDB, calendar: usageCalendar)
-    stage("usage read \(usage.available) today=\(usage.todayRequests) week=\(usage.weekRequests)")
+    stage("usage read \(usage.available) note=\(usage.note ?? "-") path=\(usageDB.path) exists=\(FileManager.default.fileExists(atPath: usageDB.path))")
     precondition(usage.available)
     precondition(abs((usage.todayCost ?? -1) - 0.15) < 0.0001)
     precondition(usage.todayRequests == 2 && usage.todayInput == 1200 && usage.todayOutput == 600)
