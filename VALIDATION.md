@@ -2,6 +2,78 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 46 / 1.0.0-rc.25: usage, preferences and status-item interaction
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The live Magpie endpoint reported `2.1158529969999975 USD`; Magpie's cached rate `6.688236` produced `¥14.15`, matching Magpie's own CLI. The running app's menu-bar description displayed the converted spend against the displayed CNY budget while retaining the canonical USD value.
+
+Runtime checks on macOS 27 verified one click opens the status panel and the next closes it. Settings showed `¥334.41` for the existing `50 USD` budget. Clearing the input and moving focus away restored `334.41`; the stored preference remained `50`. Self-tests now use the dedicated `app.aidock.selftest` preferences suite, and a complete build leaves the production budget unchanged.
+
+The final panel uses `NSVisualEffectView.Material.hudWindow`. Runtime light/dark switching was exercised through AppKit appearance observation, including the usage-card surface. Window captures confirmed the 10 pt card silhouette, the button-matched neutral fill, and a visible grayscale hover overlay in both appearances. The panel is top-anchored and content-sized; overview and Settings replace each other in place. Opening first presents cached content and schedules the complete running-app/usage rebuild for 60 ms later.
+
+## Build 45 / 1.0.0-rc.24: correct usage currency
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. Live checks established that both `GET /v1/magpie/usage?period=today` and cc-switch's `total_cost_usd` values are USD. The Magpie page and `magpie usage today` CLI display CNY by multiplying with `~/.cache/magpie/fxrate.json`. The Chinese interface now performs that conversion as well, while English remains USD. The current live endpoint reported `2.0300136489999976 USD`; at the cached rate `6.688236` it renders `¥13.58`, matching Magpie's own CLI. The shared budget remains stored in USD, so localized editing and display preserve the same percentage.
+
+## Build 44 / 1.0.0-rc.23: native status selection, no top pointer
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. Screen captures confirm that the status-item icon shows a compact native-style capsule while the panel is open and returns to an icon-only state when it closes. The highlight image is updated synchronously with the window, so both appear in the same frame. The top pointer is gone, the panel keeps its fixed 320 pt body and 18 pt rounded material mask, and its top edge moved 8 pt closer to the menu bar.
+
+## Build 43 / 1.0.0-rc.22: apex-only pointer rounding
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. macOS window captures confirm that the arrow apex is visibly rounded while both arrow-to-body joins remain sharp, with no rounded feet or shoulders. The fixed body width, adaptive usage-card fill, persistent top-anchored panel and in-place page replacement are unchanged.
+
+## Build 42 / 1.0.0-rc.21: rounded pointer and adaptive card fill
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. macOS window captures in light appearance confirm that the usage-card surface is restored and the status-item arrow now has a visibly rounded apex without separating from the panel material. New assertions verify a dark translucent card tint under Aqua and a light translucent tint under Dark Aqua, both at 5.5% opacity. The existing fixed top edge and in-place page replacement are unchanged.
+
+## Build 41 / 1.0.0-rc.20: panel arrow and mask-only outline
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The persistent panel now uses a single `NSVisualEffectView.maskImage` for the rounded body and centered status-item arrow. Window captures confirm the arrow is present in both overview and Settings, the former white outline is gone, and the fixed 320 pt body width is unchanged. The direct in-place page replacement and top-edge anchoring remain unchanged.
+
+## Build 40 / 1.0.0-rc.19: persistent Magpie-style status panel
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The `NSPopover` host was removed; both pages now live inside one persistent top-anchored `NSPanel` with a stable `NSVisualEffectView` material host. Window-level screen recording verified that Settings → overview now performs a direct in-place replacement with no blank page, crossfade ghosting, or intermediate controls. The top edge remains fixed while the bottom edge follows the destination height. Clicking outside the panel closes it. The language menu stays open without dismissing the panel, and Escape closes the menu first and the panel on the next press. A long IME edit in the budget field remains pending final owner acceptance.
+
+macOS does not expose a usable screen frame for the status-item button window on this system, so the custom panel derives its horizontal anchor from the menu-bar click position, with the button's accessibility frame as the keyboard/reopen fallback. Launch-time automatic opening remains enabled.
+
+## Build 39 / 1.0.0-rc.18: Magpie, source-aware cards, transition polish
+
+Local `build.sh` compiled and ad-hoc signed the app; every self-test group passed. New assertions cover Magpie today/7-day parsing, Codex coverage from both `agents[].id=codex` and cc-switch `app_type=codex`, one-to-three-card height calculation, both sources displayed together, source failure not hiding Codex, gray unavailable titles, card spacing, combined weekly spend, one-to-four-running-app launcher layouts, proxy-off connectivity collapse, the separator-free 16 pt launcher-to-usage gap, compact Settings row rhythm, and the non-focusing budget field. Settings and overview use fade-out, top-aligned height animation while content is transparent, then fade-in. This avoids visible control movement and two-page ghosting; Reduce Motion keeps the direct atomic switch.
+
+Live source checks used the running local Magpie aggregate endpoint and the real cc-switch SQLite database. Earlier process-transition QA confirmed that launching cc-switch added its card, kept Magpie, and still hid the standalone Codex card because both sources reported Codex coverage; quitting cc-switch returned to the compact one-card layout. The final runtime-state check had ChatGPT and Magpie running while Clash Verge was stopped, exercising the proxy-off branch. Direct screenshot automation of the menu-bar accessory was unavailable in the final pass, so visual acceptance of the exact two-row and proxy-off renders remains pending.
+
+The Magpie integration decodes only aggregated numeric fields and agent IDs. It does not read accounts, provider keys, request bodies, cookies, or gateway credentials. `/quotas` currently exposes WorkBuddy credits and DeepSeek balance but no Codex weekly quota, so the menu-bar arc falls back to the existing Codex quota unless a cc-switch budget is available.
+
+Still pending: direct visual inspection of every one-to-four-button and proxy-off combination, long-duration IME editing and outside-click commit on the budget field, light/dark visual comparison of every card combination, Magpie endpoint/version compatibility beyond the currently installed build, and hardware lid-close/wake validation.
+
+## Build 38 / 1.0.0-rc.17: automatic cc-switch visibility and adaptive overview
+
+Local `build.sh` compiled and ad-hoc signed the app; every self-test group passed. New assertions cover the collapsed 224 pt overview root without cc-switch, the expanded 298 pt layout with the usage card, 8 pt spacing above the connectivity row and between usage cards, no placeholder card, automatic menu-bar source, localized `¥` / `$`, unavailable-title colors, and Settings refreshes that preserve the existing view and budget field.
+
+Live macOS QA: launched and quit cc-switch while AI Dock was open. The popover resized without waiting for the 30-second network timer, and the menu-bar description switched from DeepSeek budget to Codex quota immediately. The no-usage overview was visually checked with its empty lower area removed. Settings remained at the full 320×292 pt content size.
+
+The open Settings page previously rebuilt on every background data refresh because the guard checked the popover container instead of its child view. It now returns early when the existing Settings view is present; committing the budget updates the menu bar without replacing the text field. This removes the periodic focus/insertion-point reset that made the budget field appear locked.
+
+Still pending: an extended real keyboard edit with the system IME, light/dark visual comparison for the adaptive height, and the separate Magpie usage integration. Magpie was confirmed to expose a local `GET /v1/magpie/usage?period=today|7d` endpoint suitable for read-only aggregation, but the product choice between replacing cc-switch data with Magpie and displaying both sources has not been made.
+
+## Build 37 / 1.0.0-rc.16: fixed layout and cc-switch launcher
+
+macOS CI passed on `macos-26`: `build.sh` compiled, ad-hoc signed, and every self-test group passed. New assertions cover the fixed 320×292 container, two-versus-three launcher layouts, no ellipsis in three-up titles, text width fit, a non-nil cc-switch icon, and the bilingual short label.
+
+Actual UI QA on the owner's Mac found that the three-up proxy launcher still displayed `Clash` instead of the documented localized short label. The three-up row now uses `代理` / `Proxy`; the legacy two-up row keeps `Clash`. Added self-test assertions for both localized labels, rebuilt successfully, and verified the Chinese and English layouts with no ellipsis or clipping. Toggling cc-switch usage off restored the two-button `打开 Codex / 打开 Clash` layout and toggling it back restored the three-button row. The cc-switch button launched the installed app successfully. The owner's language and cc-switch visibility preferences were restored after testing.
+
+Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, repeated Settings/Back navigation, actual three-button spacing); cc-switch app discovery when installed outside the two Applications folders; behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
+
+## Build 36 / 1.0.0-rc.15: cc-switch usage
+
+Source-level checks passed: Swift syntax parsed without errors for both source files; the read-only SQL was exercised against the current `~/.cc-switch/cc-switch.db` (schema 31) and returned the expected DeepSeek totals; the table aggregation was cross-checked with an independent SQLite query. No credentials were selected or printed.
+
+macOS CI passed on `macos-26` (run 48744799692): `build.sh` compiled with SQLite, ad-hoc signed the bundle, and every self-test group passed. The run also exposed and fixed an outdated Back-position assertion (now compares top-anchored screen position, since the Settings page is taller) and a missing `model` column in the fixture schema.
+
+Self-test coverage: fixture database with two providers and five usage rows verifies today/week totals, token sums, 402 counting, ISO Monday week start, budget remaining and zero clamp, full budget with no usage, unpriced rows not treated as zero spend, missing database, older schema without `status_code`, panel height 166 → 236 when the card is shown, and bilingual budget parsing.
+
+Still pending: on-screen visual inspection on the owner's Mac (light/dark, Chinese/English, actual text fit at the fixed 320×292 pt layout); behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
+
 
 ## 2026-11-12: 1.0 candidate, build 24
 

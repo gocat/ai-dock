@@ -18,14 +18,15 @@ cp build/Companion.icns "$app/Contents/Resources/Companion.icns"
 if [[ "$mode" == local-icons ]]; then
   cp Resources/CodexMono.svg Resources/ClashMono.svg "$app/Contents/Resources/"
 fi
-swiftc -swift-version 5 -O -target "${arch}-apple-macos14.0" -module-cache-path build/module-cache -framework AppKit Sources/main.swift Sources/Localization.swift -o "$app/Contents/MacOS/CodexCompanion"
-python3 - "$app/Contents/Info.plist" "$bundle_id" <<'PY'
+swiftc -swift-version 5 -O -target "${arch}-apple-macos14.0" -module-cache-path build/module-cache -framework AppKit -Xlinker -lsqlite3 Sources/main.swift Sources/Localization.swift -o "$app/Contents/MacOS/CodexCompanion"
+commit="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+python3 - "$app/Contents/Info.plist" "$bundle_id" "$commit" <<'PY'
 import plistlib,sys
 info={'CFBundleExecutable':'CodexCompanion','CFBundleIdentifier':sys.argv[2],
       'CFBundleName':'AI Dock','CFBundleDisplayName':'AI Dock','CFBundleIconFile':'Companion',
       'CFBundlePackageType':'APPL','LSApplicationCategoryType':'public.app-category.utilities',
-      'CFBundleVersion':'35','CFBundleShortVersionString':'1.0.0-rc.14','LSMinimumSystemVersion':'14.0',
-      'LSUIElement':True,'NSHighResolutionCapable':True}
+      'CFBundleVersion':'46','CFBundleShortVersionString':'1.0.0-rc.25','LSMinimumSystemVersion':'14.0',
+      'LSUIElement':True,'NSHighResolutionCapable':True,'AIDockCommit':sys.argv[3]}
 with open(sys.argv[1],'wb') as f:plistlib.dump(info,f)
 PY
 # Sign outside the repository. In synced or file-provider-managed folders the
@@ -43,4 +44,4 @@ ditto "$sign_dir/AI Dock.app" "$app"
 # The repository copy is not re-verified: this folder can regain provider metadata
 # asynchronously, which makes `codesign --verify` flaky on it. The scratch copy
 # above and the installer's staged copy are the ones that are checked.
-"$app/Contents/MacOS/CodexCompanion" --self-test
+NSUnbufferedIO=YES "$app/Contents/MacOS/CodexCompanion" --self-test
