@@ -4,9 +4,9 @@
 
 [简体中文](README.md) · English
 
-A native macOS menu bar utility for **Codex weekly quota, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
+A native macOS menu bar utility for **Codex weekly quota, DeepSeek usage recorded by cc-switch, independent ChatGPT / Google connectivity checks, quick launchers, and quiet failure reminders**.
 
-**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
+**Outer arc for quota. Center dot for connectivity.** A glance at the menu bar shows your remaining Codex weekly quota and the independent ChatGPT connectivity result, without opening the panel. The arc can instead follow a DeepSeek weekly budget. Inspired by **iPhone duo**, the design packs the most useful information into one small icon.
 
 ## Quick install
 
@@ -45,12 +45,13 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 ## What it does
 
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
+- Optionally shows the DeepSeek usage recorded locally by cc-switch: today's estimated cost, tokens, request count, and a Monday-resetting weekly budget.
 - Independently measures HTTPS response times to ChatGPT and Google.
 - Opens Codex and a user-selected proxy app; it does not change proxy settings or connect a VPN.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
-- Keeps the overview and settings at the same compact size. Reopening the popover returns to the overview.
+- Keeps a compact popover. Reopening it returns to the overview.
 
-Quota refreshes every 5 minutes; network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
+Quota refreshes every 5 minutes; cc-switch usage is re-read on the same cadence, and network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
 
 ## Build and run
 
@@ -88,6 +89,8 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 
 Probes use ephemeral URLSession instances without app-supplied credentials or cookies. Response bodies are discarded, not logged. Requests follow system networking and proxy rules; different hosts may take different routes. Reachability does not establish VPN connectivity or Codex session health.
 
+The optional cc-switch section opens `~/.cc-switch/cc-switch.db` read-only and aggregates the `proxy_request_logs` table, matching a DeepSeek provider name or any model name containing DeepSeek. It never selects `settings_config` or any credential. Costs are cc-switch's local price estimates, not DeepSeek account balance; a weekly budget remaining value is your configured budget minus this week's estimated spend, not a server quota. If cc-switch is not running or logging is disabled, the reading may stay at its last sync.
+
 Language, latency threshold, monochrome mode, sound, and a bookmark for the selected app are stored locally. Launch at login is opt-in and managed by the system login-item service. The app does not change login credentials or network settings. This describes the app's code, not a complete traffic audit of the Codex CLI or system dependencies.
 
 ## Performance and limitations
@@ -102,4 +105,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.9` (build 30) is not a final release. Settings keeps the same panel size and places Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation.
+Local candidate `1.0.0-rc.15` (build 36) is not a final release. Settings keeps Back at the overview Settings hit target. Quota reads have an approximately 8-second deadline with child cleanup; network resources time out after 8 seconds, with a 9-second wait fallback. Partial failures stop the spinner without showing a success checkmark. Wake from sleep triggers one coalesced refresh after a 5-second grace period; real lid-close/wake behaviour is still pending hardware validation. With cc-switch usage enabled, the overview grows from 320×222 to 320×292 pt and Settings is 320×330 pt; width is unchanged.

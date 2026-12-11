@@ -1,3 +1,14 @@
+# December 11 update — build 36 / 1.0.0-rc.15
+
+- Optional DeepSeek usage from cc-switch: AI Dock reads `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_request_logs`, matching a DeepSeek provider name or any model name containing DeepSeek. It shows today's/week's estimated cost, tokens, requests, HTTP 402 count and last update. Credentials and `settings_config` are never selected.
+- New DeepSeek card in the panel when cc-switch usage is enabled. The overview grows from 320×222 to 320×292 pt; Settings is 320×330 pt. Width stays 320 pt.
+- Menu-bar source can be Codex weekly quota or a DeepSeek weekly budget. The DeepSeek arc is your USD budget minus this week's estimated spend, resetting Monday 00:00 local time; with no budget the arc stays dashed and only the spend is shown.
+- Missing database, older schema or query failure degrades to “cc-switch usage unavailable”; Codex quota and connectivity checks are unchanged.
+- New self-tests cover aggregation, Monday week start, budget clamping, missing/old schema, panel sizing and bilingual budget parsing. macOS build and on-screen checks remain pending.
+- Claude Code subscription quota is intentionally out of scope in this build.
+
+---
+
 # November 13 update — build 31 / 1.0.0-rc.10
 
 - Slow connectivity now uses system orange in the menu bar, matching the panel swatch exactly. The icon-legend GIFs were regenerated with the same colour.

@@ -18,13 +18,13 @@ cp build/Companion.icns "$app/Contents/Resources/Companion.icns"
 if [[ "$mode" == local-icons ]]; then
   cp Resources/CodexMono.svg Resources/ClashMono.svg "$app/Contents/Resources/"
 fi
-swiftc -swift-version 5 -O -target "${arch}-apple-macos14.0" -module-cache-path build/module-cache -framework AppKit Sources/main.swift Sources/Localization.swift -o "$app/Contents/MacOS/CodexCompanion"
+swiftc -swift-version 5 -O -target "${arch}-apple-macos14.0" -module-cache-path build/module-cache -framework AppKit -Xlinker -lsqlite3 Sources/main.swift Sources/Localization.swift -o "$app/Contents/MacOS/CodexCompanion"
 python3 - "$app/Contents/Info.plist" "$bundle_id" <<'PY'
 import plistlib,sys
 info={'CFBundleExecutable':'CodexCompanion','CFBundleIdentifier':sys.argv[2],
       'CFBundleName':'AI Dock','CFBundleDisplayName':'AI Dock','CFBundleIconFile':'Companion',
       'CFBundlePackageType':'APPL','LSApplicationCategoryType':'public.app-category.utilities',
-      'CFBundleVersion':'35','CFBundleShortVersionString':'1.0.0-rc.14','LSMinimumSystemVersion':'14.0',
+      'CFBundleVersion':'36','CFBundleShortVersionString':'1.0.0-rc.15','LSMinimumSystemVersion':'14.0',
       'LSUIElement':True,'NSHighResolutionCapable':True}
 with open(sys.argv[1],'wb') as f:plistlib.dump(info,f)
 PY

@@ -69,6 +69,13 @@ enum L10n {
         "语言": "Language",
         "未连通": "Offline",
         "检测中": "Checking",
+        "未找到 cc-switch 用量数据库": "cc-switch usage database not found",
+        "cc-switch 用量表结构不可用": "cc-switch usage schema unavailable",
+        "cc-switch 用量查询失败": "cc-switch usage query failed",
+        "正在读取 cc-switch 用量…": "Loading cc-switch usage…",
+        "cc-switch 用量不可用": "cc-switch usage unavailable",
+        "DeepSeek 用量不可用": "DeepSeek usage unavailable",
+        "数据偏旧": "Stale data",
     ]
     static func text(_ value: String) -> String {
         let key = translations[value] != nil ? value : (translations.first { $0.value == value }?.key ?? value)

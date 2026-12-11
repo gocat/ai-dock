@@ -2,6 +2,14 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 36 / 1.0.0-rc.15: cc-switch usage
+
+Source-level checks passed: Swift syntax parsed without errors for both source files; the read-only SQL was exercised against the current `~/.cc-switch/cc-switch.db` (schema 31) and returned the expected DeepSeek totals (123 requests, about $0.095 today); the table aggregation was cross-checked with an independent SQLite query. No credentials were selected or printed.
+
+Self-test additions (run on macOS/CI, not yet executed here): fixture database with two providers and four usage rows verifies today/week totals, token sums, 402 counting, ISO Monday week start, budget remaining and zero clamp, full budget with no usage, unpriced rows not treated as zero spend, missing database, older schema without `status_code`, panel height 166 → 236 when the card is shown, and bilingual budget parsing.
+
+Not yet verified: macOS build and signing; self-test execution; actual popover rendering with the second card and 330 pt settings page; light/dark and Chinese/English text fit on screen; behavior with cc-switch closed, logging disabled, database locked, or schema upgraded; real DeepSeek 402 handling; menu-bar ring at 0% and low-budget orange/red states. No claim that cc-switch costs equal DeepSeek billing.
+
 
 ## 2026-11-12: 1.0 candidate, build 24
 

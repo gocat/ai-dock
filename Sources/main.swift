@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import QuartzCore
 import ServiceManagement
+import SQLite3
 import UniformTypeIdentifiers
 
 // Semantic foreground stays legible in the popover's vibrant material.
@@ -98,6 +99,146 @@ func fetchQuota(path: String = "/Applications/ChatGPT.app/Contents/Resources/cod
         }
     }
     return QuotaSnapshot(lines: [L("额度读取超时，请检查 Codex 登录和网络")])
+}
+
+// cc-switch keeps its local usage history in a read-only SQLite database. AI Dock
+// only reads usage aggregates and provider names; provider credentials live in a
+// different column and are never selected, logged or copied.
+struct CCSwitchUsageSnapshot {
+    static let defaultProvider = "DeepSeek"
+    var available = false
+    var provider = CCSwitchUsageSnapshot.defaultProvider
+    var todayCost: Double?
+    var todayInput = 0
+    var todayOutput = 0
+    var todayRequests = 0
+    var weekCost: Double?
+    var weekInput = 0
+    var weekOutput = 0
+    var weekRequests = 0
+    var lastUpdated: Date?
+    var insufficientToday = 0
+    var weekStart: Date?
+    var note: String?
+    var totalTokensToday: Int { todayInput + todayOutput }
+    var totalTokensWeek: Int { weekInput + weekOutput }
+    // A missing SUM means either no rows or every row was unpriced. Requests
+    // disambiguate: no requests is zero spend; requests with no cost is unpriced.
+    var todaySpend: Double? { todayRequests == 0 ? 0 : todayCost }
+    var weekSpend: Double? { weekRequests == 0 ? 0 : weekCost }
+    var isStale: Bool {
+        guard let lastUpdated = lastUpdated else { return false }
+        return Date().timeIntervalSince(lastUpdated) > 24 * 3600
+    }
+    static func costText(_ value: Double?) -> String {
+        guard let value = value, value.isFinite else { return "—" }
+        if value == 0 { return "$0" }
+        if value >= 1 { return String(format: "$%.2f", value) }
+        if value >= 0.01 { return String(format: "$%.3f", value) }
+        return String(format: "$%.4f", value)
+    }
+    static func tokenText(_ value: Int) -> String {
+        if value >= 1_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
+        if value >= 1_000 { return String(format: "%.0fK", Double(value) / 1_000) }
+        return "\(value)"
+    }
+    static func parseBudget(_ text: String) -> Double? {
+        let normalized = text.replacingOccurrences(of: ",", with: ".")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value = Double(normalized), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+    func budgetRemaining(_ budget: Double) -> Double? {
+        guard budget > 0, let cost = weekSpend, cost.isFinite else { return nil }
+        return max(0, min(1, (budget - cost) / budget))
+    }
+}
+enum CCSwitchUsageStore {
+    static var defaultDatabaseURL: URL {
+        if let home = ProcessInfo.processInfo.environment["CC_SWITCH_HOME"], !home.isEmpty {
+            return URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("cc-switch.db")
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cc-switch/cc-switch.db")
+    }
+    static func databaseExists() -> Bool { FileManager.default.fileExists(atPath: defaultDatabaseURL.path) }
+    // A weekly budget resets on Monday 00:00 local time, matching the ISO week
+    // shown by most Chinese and European calendars rather than the US Sunday start.
+    static func weekStart(_ now: Date, calendar: Calendar = .current) -> Date {
+        var iso = Calendar(identifier: .iso8601)
+        iso.timeZone = calendar.timeZone
+        return iso.dateInterval(of: .weekOfYear, for: now)?.start ?? iso.startOfDay(for: now)
+    }
+    static func read(provider: String = CCSwitchUsageSnapshot.defaultProvider, now: Date = Date(),
+                     databasePath: URL? = nil, calendar: Calendar = .current) -> CCSwitchUsageSnapshot {
+        var snapshot = CCSwitchUsageSnapshot()
+        snapshot.provider = provider
+        snapshot.weekStart = weekStart(now, calendar: calendar)
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2((databasePath ?? defaultDatabaseURL).path, &db, flags, nil) == SQLITE_OK,
+              let db = db else {
+            snapshot.note = L("未找到 cc-switch 用量数据库")
+            return snapshot
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 800)
+        guard tableExists(db, "providers"), tableExists(db, "proxy_request_logs") else {
+            snapshot.note = L("cc-switch 用量表结构不可用")
+            return snapshot
+        }
+        let sql = """
+        SELECT SUM(CASE WHEN l.created_at >= ?1 THEN l.total_cost_usd END),
+               SUM(CASE WHEN l.created_at >= ?1 THEN l.input_tokens END),
+               SUM(CASE WHEN l.created_at >= ?1 THEN l.output_tokens END),
+               SUM(CASE WHEN l.created_at >= ?1 THEN 1 ELSE 0 END),
+               SUM(CASE WHEN l.created_at >= ?1 AND l.status_code = 402 THEN 1 ELSE 0 END),
+               MAX(l.created_at),
+               SUM(l.total_cost_usd),
+               SUM(l.input_tokens),
+               SUM(l.output_tokens),
+               COUNT(*)
+        FROM proxy_request_logs l
+        LEFT JOIN providers p ON p.id = l.provider_id AND p.app_type = l.app_type
+        WHERE (p.name = ?2 COLLATE NOCASE OR l.model LIKE '%deepseek%') AND l.created_at >= ?3
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
+            snapshot.note = L("cc-switch 用量查询失败")
+            return snapshot
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(calendar.startOfDay(for: now).timeIntervalSince1970))
+        sqlite3_bind_text(stmt, 2, provider, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        sqlite3_bind_int64(stmt, 3, Int64((snapshot.weekStart ?? now).timeIntervalSince1970))
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            snapshot.note = L("cc-switch 用量查询失败")
+            return snapshot
+        }
+        snapshot.todayCost = doubleColumn(stmt, 0)
+        snapshot.todayInput = Int(sqlite3_column_int64(stmt, 1))
+        snapshot.todayOutput = Int(sqlite3_column_int64(stmt, 2))
+        snapshot.todayRequests = Int(sqlite3_column_int64(stmt, 3))
+        snapshot.insufficientToday = Int(sqlite3_column_int64(stmt, 4))
+        if sqlite3_column_type(stmt, 5) != SQLITE_NULL {
+            snapshot.lastUpdated = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+        }
+        snapshot.weekCost = doubleColumn(stmt, 6)
+        snapshot.weekInput = Int(sqlite3_column_int64(stmt, 7))
+        snapshot.weekOutput = Int(sqlite3_column_int64(stmt, 8))
+        snapshot.weekRequests = Int(sqlite3_column_int64(stmt, 9))
+        snapshot.available = true
+        return snapshot
+    }
+    private static func doubleColumn(_ stmt: OpaquePointer, _ index: Int32) -> Double? {
+        sqlite3_column_type(stmt, index) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, index)
+    }
+    private static func tableExists(_ db: OpaquePointer, _ name: String) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", -1, &stmt, nil) == SQLITE_OK else { return false }
+        sqlite3_bind_text(stmt, 1, name, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
 }
 // No auth, cookies, local proxy config or session data are used for this probe.
 // URLSession follows the system networking configuration; no proxy settings are changed.
@@ -430,6 +571,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     let refreshGlyph = RefreshGlyphButton(frame:NSRect(x:0,y:0,width:32,height:32))
     var snapshot = QuotaSnapshot(lines: [L("额度读取中…")]); var weeklyRemaining: Double?; var appearanceObserver: NSKeyValueObservation?
     var quota = [L("额度读取中…")], latency: Int?, checked = false, quotaBusy = false, probeBusy = false
+    var usage = CCSwitchUsageSnapshot(); var usageBusy = false
     var googleLatency: Int?, googleChecked = false, googleBusy = false
     var recentFailures: [Bool] = []; var reminder = FailureReminder(); var launcherError: String?
     private var displayedLamp: LampStyle?
@@ -437,6 +579,39 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     private var lampAnimationRunning = false
     var monochrome: Bool { UserDefaults.standard.bool(forKey: "monochromeIcon") }
     var threshold: Int { let n = UserDefaults.standard.integer(forKey: "threshold"); return n == 0 ? 3000 : n }
+    var showCCSwitchUsage: Bool {
+        if UserDefaults.standard.object(forKey: "showCCSwitchUsage") == nil {
+            return CCSwitchUsageStore.databaseExists()
+        }
+        return UserDefaults.standard.bool(forKey: "showCCSwitchUsage")
+    }
+    var ccSwitchProvider: String {
+        UserDefaults.standard.string(forKey: "ccSwitchProvider") ?? CCSwitchUsageSnapshot.defaultProvider
+    }
+    var deepseekWeeklyBudget: Double { UserDefaults.standard.double(forKey: "deepseekWeeklyBudget") }
+    var menuQuotaSource: String { UserDefaults.standard.string(forKey: "menuQuotaSource") ?? "codex" }
+    var menuRemaining: Double? {
+        guard menuQuotaSource == "deepseek" else { return weeklyRemaining }
+        guard showCCSwitchUsage else { return nil }
+        return usage.budgetRemaining(deepseekWeeklyBudget)
+    }
+    var menuQuotaText: String {
+        if menuQuotaSource == "deepseek" {
+            guard showCCSwitchUsage else { return L("DeepSeek 用量不可用") }
+            if let remaining = usage.budgetRemaining(deepseekWeeklyBudget) {
+                let spent = CCSwitchUsageSnapshot.costText(usage.weekSpend)
+                let budget = CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)
+                return T("DeepSeek 本周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
+                         "DeepSeek weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
+            }
+            if let cost = usage.weekSpend {
+                return T("DeepSeek 本周已用 \(CCSwitchUsageSnapshot.costText(cost))",
+                         "DeepSeek weekly spend: \(CCSwitchUsageSnapshot.costText(cost))")
+            }
+            return L("DeepSeek 用量不可用")
+        }
+        return weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Keep the existing bundle ID and preference domain across the display-name migration.
         if let bundleID = Bundle.main.bundleIdentifier,
@@ -459,7 +634,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
         // Let the system coalesce the periodic wake-ups instead of pinning them.
         timer?.tolerance = 3
-        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.checkQuota() }.tolerance = 15
+        Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.checkQuota(); self?.checkUsage() }.tolerance = 15
         // Timers do not fire while asleep, so results are stale right after wake.
         // Refresh once per wake burst; nothing here blocks the sleep notification.
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -471,7 +646,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     func item(_ title: String, _ action: Selector? = nil) -> NSMenuItem { let i = NSMenuItem(title:title,action:action,keyEquivalent:"");i.target=self;return i }
     func updateStatusItem(state: ProbeState) {
         guard let button = status?.button else { return }
-        let weeklyText = weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
+        let weeklyText = menuQuotaText
         let probeText = checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败") : L("ChatGPT HTTPS 探测尚未完成")
         button.title = ""
         let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
@@ -481,7 +656,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             lampAnimationGeneration += 1
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 lampAnimationRunning = false
-                button.image = statusIcon(remaining: weeklyRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+                button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
             } else {
                 lampAnimationRunning = true
                 let generation = lampAnimationGeneration
@@ -489,7 +664,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             }
         } else if !lampAnimationRunning {
             lampAnimationGeneration += 1
-            button.image = statusIcon(remaining: weeklyRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
+            button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         }
         button.imagePosition = .imageOnly
         let description = "\(weeklyText); \(probeText); \(probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
@@ -501,7 +676,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let flash = LampAnimationPlan.shouldFlash(target: to, monochrome: monochrome)
         let flashFrames = flash ? Int(LampAnimationPlan.flashDuration * LampAnimationPlan.framesPerSecond) : 0
         let totalFrames = transitionFrames + flashFrames
-        let remaining = weeklyRemaining
+        let remaining = menuRemaining
         let isMonochrome = monochrome
         let persistentFailure = persistentProbeFailure(recentFailures)
         for frame in 0...totalFrames {
@@ -529,10 +704,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
     }
     func finishPendingManualRefresh() {
-        guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy else { return }
+        guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy, !usageBusy else { return }
         manualRefresh = false
         refreshFinished = Date()
         refreshHadFailure = weeklyRemaining == nil || latency == nil || googleLatency == nil
+            || (showCCSwitchUsage && !usage.available)
         let completion = refreshFinished
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self = self, !self.manualRefresh, self.refreshFinished == completion else { return }
@@ -595,6 +771,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         UserDefaults.standard.set(values[sender.indexOfSelectedItem], forKey: "language")
         refreshMenu(forceSettings:true)
     }
+    @objc func setMenuQuotaSource(_ sender: NSPopUpButton) {
+        let values = ["codex", "deepseek"]
+        guard values.indices.contains(sender.indexOfSelectedItem) else { return }
+        let value = values[sender.indexOfSelectedItem]
+        UserDefaults.standard.set(value, forKey: "menuQuotaSource")
+        if value == "deepseek" && !showCCSwitchUsage {
+            UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
+            checkUsage()
+        }
+        refreshMenu(forceSettings:true)
+    }
+    @objc func toggleCCSwitchUsage() {
+        UserDefaults.standard.set(!showCCSwitchUsage, forKey: "showCCSwitchUsage")
+        if showCCSwitchUsage { checkUsage() }
+        refreshMenu(forceSettings:true)
+    }
+    @objc func setWeeklyBudget(_ sender: NSTextField) {
+        let value = CCSwitchUsageSnapshot.parseBudget(sender.stringValue)
+        UserDefaults.standard.set(value ?? 0, forKey: "deepseekWeeklyBudget")
+        if let value = value, value > 0 { sender.stringValue = String(format: "%.2f", value) }
+        else { sender.stringValue = "" }
+        refreshMenu(forceSettings:true)
+    }
     @objc func toggleLogin(_ sender: NSSwitch) {
         do {
             if sender.state == .on { try SMAppService.mainApp.register() }
@@ -604,7 +803,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         refreshMenu(forceSettings:true)
     }
     func settingsView() -> NSView {
-        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:222))
+        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:330))
         view.identifier=NSUserInterfaceItemIdentifier("settings")
         func text(_ title:String,_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ size:CGFloat = 12)->NSTextField {
             let label=NSTextField(labelWithString:title)
@@ -612,13 +811,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             label.frame=NSRect(x:x,y:y,width:width,height:18)
             view.addSubview(label);return label
         }
-        let title=text(L("设置"),48,187,190,14)
+        let title=text(L("设置"),48,295,190,14)
         title.font = .systemFont(ofSize:14,weight:.semibold)
-        let back = RefreshGlyphButton(frame:NSRect(x:12,y:180,width:32,height:32))
+        let back = RefreshGlyphButton(frame:NSRect(x:12,y:288,width:32,height:32))
         back.fixedSymbol="chevron.left";back.target=self;back.action = #selector(closeSettings)
         back.toolTip=L("返回首页");back.setAccessibilityLabel(L("返回首页"));view.addSubview(back)
-        _ = text(L("语言"),16,157,136,11)
-        let language = NSPopUpButton(frame:NSRect(x:16,y:134,width:136,height:22),pullsDown:false)
+        _ = text(L("语言"),16,265,136,11)
+        let language = NSPopUpButton(frame:NSRect(x:16,y:242,width:136,height:22),pullsDown:false)
         language.controlSize = .small
         language.addItems(withTitles:[L("跟随系统"), "简体中文", "English"])
         language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:UserDefaults.standard.string(forKey:"language") ?? "system") ?? 0)
@@ -634,23 +833,46 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             toggle.setAccessibilityLabel(title);view.addSubview(toggle)
         }
         let loginStatus = SMAppService.mainApp.status
-        toggleRow(T("开机启动", "Launch at login"),112,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
-        toggleRow(L("单色菜单栏图标"),85,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(T("故障提示音", "Failure alert sound"),58,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
-        _ = text(L("超过多久算偏慢"),16,25,108)
+        toggleRow(T("开机启动", "Launch at login"),220,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
+        toggleRow(L("单色菜单栏图标"),193,monochrome ? .on : .off,#selector(toggleMonochrome))
+        toggleRow(T("故障提示音", "Failure alert sound"),166,UserDefaults.standard.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
+        _ = text(L("超过多久算偏慢"),16,133,108)
         let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
-        choices.frame=NSRect(x:128,y:25,width:176,height:20)
+        choices.frame=NSRect(x:128,y:133,width:176,height:20)
         choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
         choices.setAccessibilityLabel(L("延迟超过所选时间时显示偏慢"))
         choices.toolTip=L("仅改变偏慢状态标识，不触发弹窗提醒");view.addSubview(choices)
         let proxy = NSButton(title:ProxyAppChoice.resolve().map { ProxyAppChoice.name($0) } ?? T("选择应用…", "Choose app…"),target:self,action:#selector(chooseProxy))
         proxy.bezelStyle = .rounded;proxy.controlSize = .small;proxy.font = .systemFont(ofSize:11)
-        proxy.frame=NSRect(x:168,y:134,width:136,height:22)
+        proxy.frame=NSRect(x:168,y:242,width:136,height:22)
         proxy.cell?.lineBreakMode = .byTruncatingTail
         proxy.toolTip=T("选择要打开的代理应用（不控制连接）", "Choose a proxy app to open; does not control connections")
         proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
-        _ = text(T("代理应用", "Proxy app"),168,157,136,11)
+        _ = text(T("代理应用", "Proxy app"),168,265,136,11)
+
+        _ = text(T("菜单栏主来源", "Menu bar source"),16,103,108,11)
+        let source = NSPopUpButton(frame:NSRect(x:128,y:80,width:176,height:22),pullsDown:false)
+        source.controlSize = .small
+        source.addItems(withTitles:[T("Codex 周额度", "Codex weekly quota"), T("DeepSeek 周预算", "DeepSeek weekly budget")])
+        source.selectItem(at: menuQuotaSource == "deepseek" ? 1 : 0)
+        source.target=self;source.action = #selector(setMenuQuotaSource(_:))
+        source.setAccessibilityLabel(T("菜单栏主来源", "Menu bar source"))
+        source.toolTip=T("菜单栏圆环跟随的来源", "Source shown by the menu-bar ring")
+        view.addSubview(source)
+        toggleRow(T("显示 cc-switch 用量", "Show cc-switch usage"),56,showCCSwitchUsage ? .on : .off,#selector(toggleCCSwitchUsage))
+        _ = text(T("DeepSeek 周预算 (USD)", "DeepSeek weekly budget (USD)"),16,26,180,11)
+        let budget = NSTextField(frame:NSRect(x:200,y:24,width:104,height:22))
+        budget.controlSize = .small
+        budget.alignment = .right
+        budget.placeholderString = T("未启用", "Off")
+        budget.stringValue = deepseekWeeklyBudget > 0 ? String(format:"%.2f", deepseekWeeklyBudget) : ""
+        budget.target=self;budget.action = #selector(setWeeklyBudget(_:))
+        budget.cell?.sendsActionOnEndEditing = true
+        budget.toolTip=T("本周花费达到该金额后圆环显示为 0；每周一 00:00 重置", "Ring reaches zero when weekly spend meets this amount; resets Monday 00:00")
+        budget.setAccessibilityLabel(T("DeepSeek 周预算（美元）", "DeepSeek weekly budget in USD"))
+        view.addSubview(budget)
+
         let note = loginError ?? (loginStatus == .requiresApproval ? T("请在系统设置的登录项中允许启动", "Allow AI Dock in System Settings > Login Items") : L("自动更新：额度 5 分钟 · 网络状态 30 秒"))
         let footer=text(note,16,3,216,9);footer.textColor = .aidockSecondary
         footer.lineBreakMode = .byTruncatingTail;footer.toolTip=note
@@ -660,7 +882,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         return view
     }
     func dashboardView(state: ProbeState) -> NSView {
-        let height:CGFloat = 166
+        let usageVisible = showCCSwitchUsage
+        let usageCardHeight: CGFloat = usageVisible ? 70 : 0
+        let height:CGFloat = 166 + usageCardHeight
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -670,7 +894,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             view.addSubview(field)
             return field
         }
-        let quotaCard=NSView(frame:NSRect(x:6,y:54,width:296,height:66))
+        let quotaY = 54 + usageCardHeight
+        let quotaCard=NSView(frame:NSRect(x:6,y:quotaY,width:296,height:66))
         quotaCard.wantsLayer=true;quotaCard.layer?.cornerRadius=10
         quotaCard.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
         view.addSubview(quotaCard)
@@ -678,7 +903,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let percentage = label(weeklyRemaining.map { "\(Int(($0 * 100).rounded()))%" } ?? "—", 214, height - 78, 78, 12, .aidockSecondary)
         percentage.alignment = .right
         percentage.setAccessibilityLabel(weeklyRemaining.map { T("Codex 本周剩余额度 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 本周额度不可用"))
-        let track = NSView(frame:NSRect(x:18,y:85,width:272,height:6))
+        let trackY = quotaY + 31
+        let track = NSView(frame:NSRect(x:18,y:trackY,width:272,height:6))
         track.wantsLayer = true
         track.layer?.cornerRadius = 3
         track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
@@ -698,10 +924,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         var details = [quotaDetail]
         if let credits=snapshot.resetCredits { details.append(T("可用重置 \(credits) 次", "Available resets: \(credits)")) }
         if snapshot.ordinaryUsageAllowed == false { details.insert(L("常规额度暂不可用"),at:0) }
-        let detail = label(details.joined(separator:" · "),16,54,276,10,.aidockSecondary)
+        let detail = label(details.joined(separator:" · "),16,quotaY,276,10,.aidockSecondary)
         detail.lineBreakMode = .byTruncatingTail
         detail.toolTip = details.joined(separator:"\n")
         detail.setAccessibilityLabel(details.joined(separator:"；"))
+
+        if usageVisible { addUsageCard(to: view, label: { label($0, $1, $2, $3, $4, $5, $6) }) }
+
         let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
         for (index, target) in targets.enumerated() {
             let x = CGFloat(6 + index * 152)
@@ -738,6 +967,74 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             view.addSubview(button)
         }
         return view
+    }
+    private func addUsageCard(to view: NSView, label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
+        let card = NSView(frame:NSRect(x:6,y:54,width:296,height:66))
+        card.wantsLayer=true;card.layer?.cornerRadius=10
+        card.layer?.backgroundColor=NSColor.labelColor.withAlphaComponent(0.045).cgColor
+        view.addSubview(card)
+        let title = label("\(usage.provider) · cc-switch", 16, 88, 180, 13, .labelColor, .semibold)
+        title.lineBreakMode = .byTruncatingTail
+        let budget = deepseekWeeklyBudget
+        let remaining = usage.budgetRemaining(budget)
+        let valueText: String
+        if let remaining = remaining { valueText = "\(Int((remaining * 100).rounded()))%" }
+        else if usage.available { valueText = CCSwitchUsageSnapshot.costText(usage.todaySpend) }
+        else { valueText = "—" }
+        let value = label(valueText, 214, 88, 78, 12, .aidockSecondary)
+        value.alignment = .right
+        if let remaining = remaining {
+            value.setAccessibilityLabel(T("DeepSeek 本周预算剩余 \(Int((remaining * 100).rounded()))%，本周已用 \(CCSwitchUsageSnapshot.costText(usage.weekSpend))", "DeepSeek weekly budget remaining: \(Int((remaining * 100).rounded()))%"))
+            let track = NSView(frame:NSRect(x:18,y:85,width:272,height:6))
+            track.wantsLayer = true
+            track.layer?.cornerRadius = 3
+            track.layer?.backgroundColor = NSColor.quaternaryLabelColor.cgColor
+            track.layer?.masksToBounds = true
+            track.toolTip = T("DeepSeek 本周预算剩余；数据来自 cc-switch 本地记录", "DeepSeek weekly budget remaining, from cc-switch local usage")
+            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
+            fill.wantsLayer = true
+            fill.layer?.cornerRadius = 3
+            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
+            track.addSubview(fill)
+            view.addSubview(track)
+        } else {
+            value.setAccessibilityLabel(T("DeepSeek 今日花费 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "DeepSeek spend today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
+        }
+        var parts: [String] = []
+        if !usage.available {
+            parts.append(usageBusy ? L("正在读取 cc-switch 用量…") : (usage.note ?? L("cc-switch 用量不可用")))
+        } else {
+            parts.append(T("今日 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "Today \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
+            if usage.totalTokensToday > 0 { parts.append("\(CCSwitchUsageSnapshot.tokenText(usage.totalTokensToday)) tokens") }
+            if usage.todayRequests > 0 { parts.append(T("\(usage.todayRequests) 次", "\(usage.todayRequests) requests")) }
+            if usage.insufficientToday > 0 { parts.append(T("402 ×\(usage.insufficientToday)", "402 ×\(usage.insufficientToday)")) }
+            if usage.isStale { parts.append(L("数据偏旧")) }
+        }
+        let detailText = parts.joined(separator: " · ")
+        let detail = label(detailText, 16, 54, 276, 10, .aidockSecondary)
+        detail.lineBreakMode = .byTruncatingTail
+        var tip: [String] = [T("来源：cc-switch 本地用量记录（只读，不含密钥）", "Source: cc-switch local usage (read-only, no credentials)")]
+        if usage.available {
+            tip.append(T("今日：\(CCSwitchUsageSnapshot.costText(usage.todaySpend)) · 输入 \(usage.todayInput) · 输出 \(usage.todayOutput) · \(usage.todayRequests) 次",
+                         "Today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend)) · input \(usage.todayInput) · output \(usage.todayOutput) · \(usage.todayRequests) requests"))
+            tip.append(T("本周：\(CCSwitchUsageSnapshot.costText(usage.weekSpend)) · 输入 \(usage.weekInput) · 输出 \(usage.weekOutput) · \(usage.weekRequests) 次",
+                         "This week: \(CCSwitchUsageSnapshot.costText(usage.weekSpend)) · input \(usage.weekInput) · output \(usage.weekOutput) · \(usage.weekRequests) requests"))
+            if let remaining = remaining {
+                tip.append(T("本周预算 \(CCSwitchUsageSnapshot.costText(budget))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
+                             "Weekly budget \(CCSwitchUsageSnapshot.costText(budget)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
+            }
+            if let last = usage.lastUpdated {
+                let formatter = DateFormatter(); formatter.dateFormat = "M/d HH:mm"
+                tip.append(T("最后更新：\(formatter.string(from: last))（本地时间）", "Last update: \(formatter.string(from: last)) (local time)"))
+            }
+            if usage.insufficientToday > 0 {
+                tip.append(T("今日有 \(usage.insufficientToday) 次 402 余额不足记录", "\(usage.insufficientToday) HTTP 402 insufficient-balance responses today"))
+            }
+        } else if let note = usage.note {
+            tip.append(note)
+        }
+        detail.toolTip = tip.joined(separator: "\n")
+        detail.setAccessibilityLabel(tip.joined(separator: "；"))
     }
     func launcherView() -> NSView {
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: 52))
@@ -807,18 +1104,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         guard wakeCoalescer.allows() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeGraceSeconds) { [weak self] in
             guard let self = self, !self.manualRefresh else { return }
-            self.checkQuota(); self.checkProxy(); self.checkGoogle()
+            self.checkQuota(); self.checkProxy(); self.checkGoogle(); self.checkUsage()
         }
     }
     @objc func refresh() {
         guard !manualRefresh else { return }
         refreshFinished = nil
         manualRefresh = true
-        checkQuota(); checkProxy(); checkGoogle()
+        checkQuota(); checkProxy(); checkGoogle(); checkUsage()
         refreshMenu()
     }
     func checkQuota() { guard !quotaBusy else{return};quotaBusy=true
         DispatchQueue.global(qos:.utility).async { let result=fetchQuota();DispatchQueue.main.async { self.snapshot=result;self.quota=result.lines;self.weeklyRemaining=result.weeklyRemaining;self.quotaBusy=false;self.refreshMenu() } }
+    }
+    func checkUsage() { guard !usageBusy else{return};usageBusy=true
+        let provider=ccSwitchProvider
+        DispatchQueue.global(qos:.utility).async {
+            let result=CCSwitchUsageStore.read(provider:provider)
+            DispatchQueue.main.async { self.usage=result;self.usageBusy=false;self.refreshMenu() }
+        }
     }
     func checkProxy() { guard !probeBusy else{return};probeBusy=true
         DispatchQueue.global(qos:.utility).async { let value=probe();DispatchQueue.main.async {
@@ -902,12 +1206,18 @@ if CommandLine.arguments.contains("--self-test") {
     L10n.override = "zh-Hans"
     let _ = NSApplication.shared
     let fixture = App()
+    let savedShowUsage = UserDefaults.standard.object(forKey: "showCCSwitchUsage")
+    let savedMenuSource = UserDefaults.standard.object(forKey: "menuQuotaSource")
+    let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
+    UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
+    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
+    UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
-    precondition(settings.frame.size == NSSize(width:320,height:222))
-    precondition(fixture.dashboardView(state:.normal).frame.height+56 == settings.frame.height)
+    precondition(settings.frame.size == NSSize(width:320,height:330))
+    precondition(fixture.dashboardView(state:.normal).frame.height == 166)
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
-    precondition(fixture.dashboardView(state:.normal).frame.height+56 == settings.frame.height)
+    precondition(fixture.dashboardView(state:.normal).frame.height == 166)
     fixture.settingsOpen=true
     fixture.popoverDidClose(Notification(name:NSPopover.didCloseNotification))
     precondition(!fixture.settingsOpen)
@@ -1032,6 +1342,82 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: countdown and authoritative optional reset credits")
     print("PASS: weekly selection, unknown/nonweekly/other buckets, quota bounds, nonfinite data, all lamp states")
     print("PASS: quota parsing, missing data, clamping, backend denial; failure reminder policy")
+    var usageCalendar = Calendar(identifier: .iso8601)
+    usageCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    let usageNow = usageCalendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 15))!
+    let usageToday = Int(usageNow.timeIntervalSince1970)
+    let usageDB = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("aidock-usage-\(UUID().uuidString).db")
+    var usageHandle: OpaquePointer?
+    precondition(sqlite3_open(usageDB.path, &usageHandle) == SQLITE_OK)
+    if let handle = usageHandle {
+        let sql = """
+        CREATE TABLE providers (id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, app_type));
+        CREATE TABLE proxy_request_logs (provider_id TEXT, app_type TEXT, created_at INTEGER, total_cost_usd REAL, input_tokens INTEGER, output_tokens INTEGER, status_code INTEGER);
+        INSERT INTO providers VALUES ('p1','claude-desktop','DeepSeek');
+        INSERT INTO providers VALUES ('p2','codex','Other');
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday),0.10,1000,500,200);
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 3600),0.05,200,100,402);
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 2),0.20,3000,1000,200);
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 86400 * 8),9.99,999999,999999,200);
+        INSERT INTO proxy_request_logs VALUES ('p2','codex',\(usageToday),5.00,50000,50000,200);
+        """
+        precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+    }
+    let usage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: usageDB, calendar: usageCalendar)
+    precondition(usage.available)
+    precondition(abs((usage.todayCost ?? -1) - 0.15) < 0.0001)
+    precondition(usage.todayRequests == 2 && usage.todayInput == 1200 && usage.todayOutput == 600)
+    precondition(usage.weekRequests == 3 && usage.totalTokensWeek == 5800)
+    precondition(abs((usage.weekCost ?? -1) - 0.35) < 0.0001)
+    precondition(usage.insufficientToday == 1)
+    precondition(abs((usage.budgetRemaining(1.0) ?? -1) - 0.65) < 0.0001)
+    precondition(usage.budgetRemaining(0.35) == 0)
+    precondition(usage.budgetRemaining(0) == nil)
+    let emptyUsage = CCSwitchUsageSnapshot(available: true)
+    precondition(emptyUsage.todaySpend == 0 && emptyUsage.weekSpend == 0)
+    precondition(emptyUsage.budgetRemaining(1) == 1, "No usage this week leaves the full budget")
+    var unpricedUsage = CCSwitchUsageSnapshot(available: true)
+    unpricedUsage.weekRequests = 1
+    precondition(unpricedUsage.weekSpend == nil, "Unpriced rows must not be reported as zero spend")
+    let usageWeekStart = CCSwitchUsageStore.weekStart(usageNow, calendar: usageCalendar)
+    precondition(usageCalendar.component(.weekday, from: usageWeekStart) == 2, "Weekly budget must start on Monday")
+    precondition(usageCalendar.startOfDay(for: usageWeekStart) == usageWeekStart)
+    let missingUsage = CCSwitchUsageStore.read(provider: "DeepSeek", databasePath: URL(fileURLWithPath: "/nonexistent/aidock-usage.db"), calendar: usageCalendar)
+    precondition(!missingUsage.available && missingUsage.note != nil)
+    let oldUsageDB = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("aidock-usage-old-\(UUID().uuidString).db")
+    var oldUsageHandle: OpaquePointer?
+    precondition(sqlite3_open(oldUsageDB.path, &oldUsageHandle) == SQLITE_OK)
+    if let handle = oldUsageHandle {
+        let sql = """
+        CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT);
+        CREATE TABLE proxy_request_logs (provider_id TEXT, app_type TEXT, created_at INTEGER, total_cost_usd REAL, input_tokens INTEGER, output_tokens INTEGER);
+        """
+        precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+    }
+    let oldUsage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: oldUsageDB, calendar: usageCalendar)
+    precondition(!oldUsage.available, "Old cc-switch schema must degrade instead of returning wrong totals")
+    fixture.usage = usage
+    UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
+    precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must extend the panel by 70 pt")
+    UserDefaults.standard.set("deepseek", forKey: "menuQuotaSource")
+    UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
+    precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
+    precondition(fixture.menuQuotaText.contains("65%"))
+    UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
+    precondition(fixture.dashboardView(state: .normal).frame.height == 166, "Hidden usage card must restore the compact panel")
+    UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
+    UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
+    precondition(CCSwitchUsageSnapshot.parseBudget("12,5") == 12.5)
+    precondition(CCSwitchUsageSnapshot.parseBudget(" 0 ") == 0)
+    precondition(CCSwitchUsageSnapshot.parseBudget("-1") == nil)
+    precondition(CCSwitchUsageSnapshot.parseBudget("abc") == nil)
+    precondition(CCSwitchUsageSnapshot.costText(nil) == "—")
+    precondition(CCSwitchUsageSnapshot.tokenText(1_500) == "2K")
+    try? FileManager.default.removeItem(at: usageDB)
+    try? FileManager.default.removeItem(at: oldUsageDB)
+    print("PASS: cc-switch usage aggregation, Monday budget window, missing/old schema fallback, panel sizing")
     let cachedError = QuotaSnapshot(lines:[L("未找到 Codex CLI")])
     let savedLanguage = UserDefaults.standard.string(forKey:"language")
     L10n.override = "en"
@@ -1043,19 +1429,31 @@ if CommandLine.arguments.contains("--self-test") {
     for language in ["en", "zh-Hans"] {
         L10n.override = language
         let settings = fixture.settingsView()
-        precondition(settings.frame.size == NSSize(width:320,height:222))
+        precondition(settings.frame.size == NSSize(width:320,height:330))
         precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
         for field in settings.subviews.compactMap({ $0 as? NSTextField }) {
             precondition(field.attributedStringValue.size().width <= field.frame.width + 1, "Settings text overflow: " + field.stringValue)
         }
-        precondition(fixture.dashboardView(state:.normal).frame.height+56 == settings.frame.height)
+        precondition(fixture.dashboardView(state:.normal).frame.height == 166)
     }
     precondition(UserDefaults.standard.string(forKey:"language") == savedLanguage)
+    if let savedShowUsage = savedShowUsage { UserDefaults.standard.set(savedShowUsage, forKey:"showCCSwitchUsage") }
+    else { UserDefaults.standard.removeObject(forKey:"showCCSwitchUsage") }
+    if let savedMenuSource = savedMenuSource { UserDefaults.standard.set(savedMenuSource, forKey:"menuQuotaSource") }
+    else { UserDefaults.standard.removeObject(forKey:"menuQuotaSource") }
+    if let savedBudget = savedBudget { UserDefaults.standard.set(savedBudget, forKey:"deepseekWeeklyBudget") }
+    else { UserDefaults.standard.removeObject(forKey:"deepseekWeeklyBudget") }
     L10n.override = nil
     print("PASS: cached error localization, English countdown/status, bilingual settings fit, unchanged user language preference")
 
 } else if CommandLine.arguments.contains("--diagnose") {
     print(fetchQuota().lines.joined(separator:"\n"))
+    let usage = CCSwitchUsageStore.read()
+    if usage.available {
+        print("cc-switch \(usage.provider): today \(CCSwitchUsageSnapshot.costText(usage.todayCost)), week \(CCSwitchUsageSnapshot.costText(usage.weekCost)), \(usage.todayRequests)/\(usage.weekRequests) requests, 402 today \(usage.insufficientToday)")
+    } else {
+        print("cc-switch usage unavailable: \(usage.note ?? "unknown")")
+    }
     for target in ProbeTarget.allCases {
         print(probe(target).map { "\(target.name) HTTPS latency: \($0) ms" } ?? "\(target.name) HTTPS probe unavailable")
     }
