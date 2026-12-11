@@ -1365,6 +1365,7 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: countdown and authoritative optional reset credits")
     print("PASS: weekly selection, unknown/nonweekly/other buckets, quota bounds, nonfinite data, all lamp states")
     print("PASS: quota parsing, missing data, clamping, backend denial; failure reminder policy")
+    stage("usage fixture create")
     var usageCalendar = Calendar(identifier: .iso8601)
     usageCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
     let usageNow = usageCalendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 15))!
@@ -1388,6 +1389,7 @@ if CommandLine.arguments.contains("--self-test") {
         sqlite3_close(handle)
     }
     let usage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: usageDB, calendar: usageCalendar)
+    stage("usage read \(usage.available) today=\(usage.todayRequests) week=\(usage.weekRequests)")
     precondition(usage.available)
     precondition(abs((usage.todayCost ?? -1) - 0.15) < 0.0001)
     precondition(usage.todayRequests == 2 && usage.todayInput == 1200 && usage.todayOutput == 600)
@@ -1421,9 +1423,11 @@ if CommandLine.arguments.contains("--self-test") {
     }
     let oldUsage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: oldUsageDB, calendar: usageCalendar)
     precondition(!oldUsage.available, "Old cc-switch schema must degrade instead of returning wrong totals")
+    stage("usage dashboard")
     fixture.usage = usage
     UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
     precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must extend the panel by 70 pt")
+    stage("usage menu budget")
     UserDefaults.standard.set("deepseek", forKey: "menuQuotaSource")
     UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
     precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
