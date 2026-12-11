@@ -43,4 +43,4 @@ ditto "$sign_dir/AI Dock.app" "$app"
 # The repository copy is not re-verified: this folder can regain provider metadata
 # asynchronously, which makes `codesign --verify` flaky on it. The scratch copy
 # above and the installer's staged copy are the ones that are checked.
-NSUnbufferedIO=YES SWIFT_BACKTRACE=enable=yes "$app/Contents/MacOS/CodexCompanion" --self-test
+NSUnbufferedIO=YES "$app/Contents/MacOS/CodexCompanion" --self-test

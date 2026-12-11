@@ -1203,52 +1203,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     }
 }
 if CommandLine.arguments.contains("--self-test") {
-    func stage(_ text: String) {
-        try? FileHandle.standardError.write(contentsOf: Data("STAGE: \(text)\n".utf8))
-    }
-    L10n.override = "zh-Hans"
-    stage("NSApplication")
     let _ = NSApplication.shared
-    stage("App init")
     let fixture = App()
-    stage("defaults")
     let savedShowUsage = UserDefaults.standard.object(forKey: "showCCSwitchUsage")
     let savedMenuSource = UserDefaults.standard.object(forKey: "menuQuotaSource")
     let savedBudget = UserDefaults.standard.object(forKey: "deepseekWeeklyBudget")
     UserDefaults.standard.set(false, forKey: "showCCSwitchUsage")
     UserDefaults.standard.set("codex", forKey: "menuQuotaSource")
     UserDefaults.standard.set(0.0, forKey: "deepseekWeeklyBudget")
-    stage("settingsView")
     let settings = fixture.settingsView()
-    stage("settings frame \(settings.frame)")
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
-    stage("settings bounds")
     precondition(settings.frame.size == NSSize(width:320,height:330))
-    stage("dashboard compact")
     precondition(fixture.dashboardView(state:.normal).frame.height == 166)
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
     precondition(fixture.dashboardView(state:.normal).frame.height == 166)
-    stage("early UI checks done")
     fixture.settingsOpen=true
     fixture.popoverDidClose(Notification(name:NSPopover.didCloseNotification))
     precondition(!fixture.settingsOpen)
-    stage("glyph running")
     fixture.refreshGlyph.update(.running)
     precondition(!fixture.refreshGlyph.isEnabled && fixture.refreshGlyph.hasFixedRotationCenter())
     fixture.refreshGlyph.frame.origin = NSPoint(x:220,y:118)
     fixture.refreshGlyph.update(.running)
     precondition(fixture.refreshGlyph.hasFixedRotationCenter())
-    stage("glyph success")
     fixture.refreshGlyph.update(.success)
     precondition(fixture.refreshGlyph.isEnabled && fixture.refreshGlyph.toolTip == "刷新完成")
-    stage("glyph failure")
     fixture.refreshGlyph.update(.failure)
     precondition(fixture.refreshGlyph.toolTip!.contains("部分数据"))
     precondition(RefreshGlyphButton.arcCenter == NSPoint(x:16,y:16))
     precondition(!fixture.refreshGlyph.isSpinning)
     fixture.refreshGlyph.update(.idle)
     precondition(!fixture.refreshGlyph.isSpinning)
-    stage("glyph idle")
     let dashboard=fixture.dashboardView(state:.normal)
     let gear=dashboard.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("设置") }!
     let back=settings.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == L("返回首页") }!
@@ -1259,12 +1243,10 @@ if CommandLine.arguments.contains("--self-test") {
     let gearTopGap = rootHeight - (gear.frame.maxY + 56)
     precondition(abs(backTopGap - gearTopGap) < 0.5, "Back must share the on-screen Settings hit target")
     precondition(back.frame.minX == gear.frame.minX + 6, "Back must share the Settings horizontal inset")
-    stage("quota timeout")
     let timedStart=ProcessInfo.processInfo.systemUptime
     let timed=fetchQuota(path:"/bin/sh",arguments:["-c", "trap '' TERM; while :; do read line || :; done"],timeout:0.3)
     precondition(timed.weeklyRemaining == nil && timed.lines.first!.contains("超时"))
     precondition(ProcessInfo.processInfo.systemUptime-timedStart < 1.5, "Quota timeout must reap unresponsive child")
-    stage("quota timeout done")
     let missing=fetchQuota(path:"/nonexistent/aidock-test-cli",timeout:0.1)
     precondition(missing.lines == [L("未找到 Codex CLI")])
     var gate = RefreshCoalescer(minimumInterval: 10)
@@ -1365,7 +1347,6 @@ if CommandLine.arguments.contains("--self-test") {
     print("PASS: countdown and authoritative optional reset credits")
     print("PASS: weekly selection, unknown/nonweekly/other buckets, quota bounds, nonfinite data, all lamp states")
     print("PASS: quota parsing, missing data, clamping, backend denial; failure reminder policy")
-    stage("usage fixture create")
     var usageCalendar = Calendar(identifier: .iso8601)
     usageCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
     let usageNow = usageCalendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 15))!
@@ -1389,7 +1370,6 @@ if CommandLine.arguments.contains("--self-test") {
         sqlite3_close(handle)
     }
     let usage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: usageDB, calendar: usageCalendar)
-    stage("usage read \(usage.available) note=\(usage.note ?? "-") path=\(usageDB.path) exists=\(FileManager.default.fileExists(atPath: usageDB.path))")
     precondition(usage.available)
     precondition(abs((usage.todayCost ?? -1) - 0.15) < 0.0001)
     precondition(usage.todayRequests == 2 && usage.todayInput == 1200 && usage.todayOutput == 600)
@@ -1423,11 +1403,9 @@ if CommandLine.arguments.contains("--self-test") {
     }
     let oldUsage = CCSwitchUsageStore.read(provider: "DeepSeek", now: usageNow, databasePath: oldUsageDB, calendar: usageCalendar)
     precondition(!oldUsage.available, "Old cc-switch schema must degrade instead of returning wrong totals")
-    stage("usage dashboard")
     fixture.usage = usage
     UserDefaults.standard.set(true, forKey: "showCCSwitchUsage")
     precondition(fixture.dashboardView(state: .normal).frame.height == 236, "Usage card must extend the panel by 70 pt")
-    stage("usage menu budget")
     UserDefaults.standard.set("deepseek", forKey: "menuQuotaSource")
     UserDefaults.standard.set(1.0, forKey: "deepseekWeeklyBudget")
     precondition(abs((fixture.menuRemaining ?? -1) - 0.65) < 0.0001)
