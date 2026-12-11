@@ -738,6 +738,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
             if !forceSettings, popover.contentViewController?.view.identifier == NSUserInterfaceItemIdentifier("settings") { return }
             panelBuildCount += 1
             let view = settingsView()
+            // Set size both before and after swapping the content view: dashboard
+            // and settings now have different heights (292 vs 330 pt), and the
+            // popover otherwise keeps the previous height during the swap.
+            popover.contentSize = view.frame.size
             popover.contentViewController?.view = view
             popover.contentSize = view.frame.size
             return
@@ -753,6 +757,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         let launchers = launcherView()
         launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
         root.addSubview(launchers)
+        popover.contentSize = root.frame.size
         popover.contentViewController?.view = root
         popover.contentSize = root.frame.size
     }
