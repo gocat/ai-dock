@@ -575,6 +575,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
     var panelBuildCount = 0
     var wakeCoalescer = RefreshCoalescer(minimumInterval: 10)
     let popover = NSPopover()
+    let popoverContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 292))
     var manualRefresh = false
     var refreshFinished: Date?
     var refreshHadFailure = false
@@ -640,8 +641,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         status.button?.action = #selector(togglePanel)
         popover.behavior = .transient
         popover.delegate = self
-        popover.contentViewController = NSViewController()
-        popover.contentSize = NSSize(width: 320, height: 292)
+        let controller = NSViewController()
+        controller.view = popoverContainer
+        popover.contentViewController = controller
+        popover.contentSize = popoverContainer.frame.size
         refreshMenu(); refresh()
         DispatchQueue.main.async { if !self.popover.isShown { self.togglePanel() } }
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
@@ -730,10 +733,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDeleg
         }
     }
     func installPopoverContent(_ view: NSView) {
-        let size = view.frame.size
-        view.frame = NSRect(origin: .zero, size: size)
-        popover.contentViewController?.view = view
-        popover.contentViewController?.view.frame = NSRect(origin: .zero, size: size)
+        popoverContainer.subviews.forEach { $0.removeFromSuperview() }
+        view.frame = NSRect(origin: .zero, size: popoverContainer.bounds.size)
+        popoverContainer.addSubview(view)
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
         let state = ProbeState.state(checked: checked, latency: latency, threshold: threshold)
@@ -1228,6 +1230,7 @@ if CommandLine.arguments.contains("--self-test") {
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
     precondition(settings.frame.size == NSSize(width:320,height:292))
+    precondition(fixture.popoverContainer.frame.size == NSSize(width:320,height:292))
     precondition(fixture.dashboardView(state:.normal).frame.height == 236)
     precondition(fixture.dashboardView(state:.normal).frame.height + 56 == 292, "Dashboard root must match the fixed popover height")
     fixture.snapshot.resetCredits=2;fixture.snapshot.ordinaryUsageAllowed=false
