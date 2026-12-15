@@ -2,6 +2,12 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 47 / 1.0.0-rc.26: one light status-item selection
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item now handles left mouse-down/up through one app-local event path before `NSStatusBarButton` can enter its native highlighted state; the button cell's highlight and state masks are also empty. This removes the transient AppKit white flash and leaves only the custom capsule for both pressed and open states.
+
+The selection is fixed at 36×24 pt and drawn with a fixed white 18% fill instead of resolving `labelColor` through the app's light appearance. A runtime capture in light appearance over the current dark menu bar confirmed that the capsule is visibly lighter than its backdrop (center pixel changed from roughly RGB 96/113/147 to 126/140/168) and retains the same 36×24 pt geometry. The new self-test assertion verifies the fixed light fill independently of appearance.
+
 ## Build 46 / 1.0.0-rc.25: usage, preferences and status-item interaction
 
 Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The live Magpie endpoint reported `2.1158529969999975 USD`; Magpie's cached rate `6.688236` produced `¥14.15`, matching Magpie's own CLI. The running app's menu-bar description displayed the converted spend against the displayed CNY budget while retaining the canonical USD value.

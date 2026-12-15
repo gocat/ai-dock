@@ -730,8 +730,12 @@ final class HoverButton: NSButton {
     }
 }
 final class StatusSelectionFillView: NSView {
+    // The menu-bar backdrop is independent of the app's light/dark appearance.
+    // A fixed light fill avoids resolving labelColor to black in light mode.
+    static let fillColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.18)
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.14).setFill()
+        Self.fillColor.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
     }
 }
@@ -764,7 +768,6 @@ final class StatusSelectionWindow: NSPanel {
     func show(around statusButton: NSStatusBarButton) {
         guard let buttonFrame = statusButtonScreenFrame(statusButton) else { hide(); return }
         let frame = centeredFrame(around: buttonFrame, size: Self.selectionSize)
-        appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
         setFrame(frame, display: false)
         fillView.needsDisplay = true
         orderFrontRegardless()
@@ -1194,6 +1197,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var budgetField: NSTextField?
     private var settingsClickMonitor: Any?
     private var statusMouseMonitors: [Any] = []
+    private var statusPointerIsDown = false
     private var ccSwitchProcessSource: DispatchSourceProcess?
     private var ccSwitchProcessID: pid_t?
     private var magpieProcessSource: DispatchSourceProcess?
@@ -1272,6 +1276,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.synchronizePanelAppearance(rebuildContent: true)
         }
         status.button?.isBordered = false
+        // Suppress AppKit's own status-button flash; the status capsule is the
+        // single custom-drawn highlight for both press and open states.
+        if let cell = status.button?.cell as? NSButtonCell {
+            cell.highlightsBy = []
+            cell.showsStateBy = []
+        }
         status.button?.target = self
         status.button?.action = #selector(togglePanel)
         status.button?.sendAction(on: [.leftMouseUp])
@@ -1310,7 +1320,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func synchronizePanelAppearance(rebuildContent: Bool) {
         guard let button = status?.button else { return }
         let appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
-        statusSelection.appearance = appearance
         popover.window.appearance = appearance
         if statusSelection.isVisible { statusSelection.show(around: button) }
         guard synchronizedPanelAppearance != appearance.name else { return }
@@ -1997,7 +2006,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func installStatusClickMonitors() {
         guard statusMouseMonitors.isEmpty else { return }
-        let handler: (NSEvent) -> Void = { [weak self] _ in
+        let statusButtonContainsMouse: () -> Bool = { [weak self] in
+            guard let self,
+                  let statusFrame = self.status?.button.flatMap(statusButtonScreenFrame) else { return false }
+            return statusFrame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp], handler: { [weak self] event in
+            guard let self else { return event }
+            if event.type == .leftMouseDown {
+                if statusButtonContainsMouse() {
+                    self.statusPointerIsDown = true
+                    self.togglePanel()
+                    return nil
+                }
+                if self.popover.isShown, !self.popover.window.frame.contains(NSEvent.mouseLocation) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.popover.isShown else { return }
+                        self.popover.performClose(nil)
+                    }
+                }
+                return event
+            }
+            if event.type == .leftMouseUp, self.statusPointerIsDown {
+                self.statusPointerIsDown = false
+                return nil
+            }
+            return event
+        }) {
+            statusMouseMonitors.append(local)
+        }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] _ in
             guard let self, self.popover.isShown else { return }
             let point = NSEvent.mouseLocation
             let statusFrame = self.status?.button.flatMap(statusButtonScreenFrame)
@@ -2008,14 +2046,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.popover.performClose(nil)
                 }
             }
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { event in
-            handler(event)
-            return event
         }) {
-            statusMouseMonitors.append(local)
-        }
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: handler) {
             statusMouseMonitors.append(global)
         }
     }
@@ -2234,6 +2265,11 @@ if CommandLine.arguments.contains("--self-test") {
     )
     precondition(selectionFrame == NSRect(x: 968, y: 958, width: 36, height: 24),
                  "Status selection must stay centered on the actual status item")
+    let selectionFill = StatusSelectionFillView.fillColor.usingColorSpace(.deviceRGB)!
+    precondition(selectionFill.redComponent > 0.99 && selectionFill.greenComponent > 0.99
+                 && selectionFill.blueComponent > 0.99 && selectionFill.alphaComponent > 0.15
+                 && selectionFill.alphaComponent < 0.25,
+                 "Status selection must use one fixed light fill independent of app appearance")
     let fixture = App()
     AppPreferences.resetTestStore()
     let savedBudget = AppPreferences.store.object(forKey: "deepseekWeeklyBudget")

@@ -1,3 +1,10 @@
+# December 15 update — build 47 / 1.0.0-rc.26
+
+- Unified the status-item selection highlight in code. Left mouse-down/up are intercepted before `NSStatusBarButton` receives them, and button-cell highlight masks are cleared, so AppKit no longer draws a transient white flash or a second, differently sized native highlight.
+- Replaced the appearance-dependent selection fill with one fixed light capsule: 36×24 pt, white at 18% opacity. It stays light even when the app panel is in light appearance over a dark menu-bar backdrop.
+
+---
+
 # December 11 update — build 46 / 1.0.0-rc.25
 
 - Isolated self-test preferences into `app.aidock.selftest`. Earlier tests ran inside the production bundle identifier and could leave the weekly budget changed or zero if a self-test stopped before restoring it.
