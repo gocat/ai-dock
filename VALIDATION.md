@@ -4,7 +4,7 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 48 / 1.0.0-rc.27: native panel gap and translucent separator
 
-Local `build.sh` compiled, ad-hoc signed and passed all 13 self-test groups. New assertions lock the 5 pt menu-bar gap, the appearance-aware separator colors, its fixed 296×1 pt geometry, and its absence when the proxy is stopped. The dark separator resolves to white at 14% opacity; the light separator remains black at 12% opacity.
+Local `build.sh` compiled, ad-hoc signed and passed all 12 self-test groups. New assertions lock the 5 pt menu-bar gap, the appearance-aware separator colors, its fixed 296×1 pt geometry, and its absence when the proxy is stopped. The dark separator resolves to white at 14% opacity; the light separator remains black at 12% opacity.
 
 Native-resolution verification used a 5120×2880 capture on the 2560×1440 menu-bar display. The status selection ended at row 55 and the panel's outer edge began at row 69, leaving 13 transparent pixels; the native reference capture measured the same 13 px gap. At a stable panel column, the separator rendered as two Retina pixels with RGB `92,116,145` over a `66,93,127` surface. That is exactly white at 14% opacity (`66×0.86+255×0.14≈92`, `93×0.86+255×0.14≈116`, `127×0.86+255×0.14≈145`). The native reference separator measured approximately 13–14% white. Runtime verification covered the current dark appearance; the light color is covered by the resolved-color self-test but still awaits a physical light-mode capture.
 
