@@ -1,3 +1,10 @@
+# December 15 update — build 48 / 1.0.0-rc.27
+
+- Moved the panel's outer edge from 9 pt to 5 pt below the menu bar. Native-resolution captures now show the same 13 px gap between the status selection and panel edge as the native menu reference.
+- Replaced the launcher `NSBox.separator` with a fixed 1 pt appearance-aware separator. Dark mode uses white at 14% opacity, matching the native dark-menu hairline instead of resolving to near-black over the HUD material.
+
+---
+
 # December 15 update — build 47 / 1.0.0-rc.26
 
 - Fixed the status-item selection at the event source. The visible 36×24 pt light fill and its transparent click target now share one geometry definition and sit above the status-item host, so the host never receives mouse-down and cannot draw its own darker, differently sized press backdrop.

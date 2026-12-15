@@ -592,6 +592,15 @@ func usageTrackFillColor(for appearance: NSAppearance) -> NSColor {
     }
     return resolved
 }
+func panelSeparatorColor(for appearance: NSAppearance) -> NSColor {
+    let isDark = baseAquaAppearance(matching: appearance)
+        .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    // Native dark menus use a translucent white hairline. `NSBox.separator`
+    // resolves nearly black over the HUD material, so resolve it explicitly.
+    return isDark
+        ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.14)
+        : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.12)
+}
 func statusItemViewScreenFrame(_ statusView: NSView) -> NSRect? {
     guard let window = statusView.window else { return nil }
     let frameInWindow = statusView.convert(statusView.bounds, to: nil)
@@ -691,6 +700,21 @@ final class UsageTrackBackgroundView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         usageTrackFillColor(for: effectiveAppearance).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
+}
+final class PanelSeparatorView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+    override var isOpaque: Bool { false }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        panelSeparatorColor(for: effectiveAppearance).setFill()
+        NSBezierPath(rect: bounds).fill()
     }
 }
 final class HoverButton: NSButton {
@@ -882,7 +906,9 @@ final class StatusPanelWindow: NSPanel {
     }
 }
 final class StatusPanel: NSObject, NSWindowDelegate {
-    private static let menuBarGap: CGFloat = 9
+    // Native menu extras leave about 5 pt between the menu bar and the panel's
+    // visible edge. Keep that gap as one geometry constant.
+    static let menuBarGap: CGFloat = 5
     private static let iconLeftInset: CGFloat = 27
 
     let window: StatusPanelWindow
@@ -1585,9 +1611,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         root.addSubview(dashboard)
         if hasLaunchers {
             if proxyRunning {
-                let line = NSBox(frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1))
+                let line = PanelSeparatorView(
+                    frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1)
+                )
                 line.identifier = NSUserInterfaceItemIdentifier("launcher-separator")
-                line.boxType = .separator
                 root.addSubview(line)
             }
             launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
@@ -2404,6 +2431,18 @@ if CommandLine.arguments.contains("--self-test") {
     let darkCardFill = usageCardFillColor(for: darkAppearance)
     let lightTrackFill = usageTrackFillColor(for: lightAppearance)
     let darkTrackFill = usageTrackFillColor(for: darkAppearance)
+    let lightSeparator = panelSeparatorColor(for: lightAppearance).usingColorSpace(.deviceRGB)!
+    let darkSeparator = panelSeparatorColor(for: darkAppearance).usingColorSpace(.deviceRGB)!
+    precondition(StatusPanel.menuBarGap == 5,
+                 "The panel must keep the compact native menu-bar gap")
+    precondition(darkSeparator.redComponent > 0.99 && darkSeparator.greenComponent > 0.99
+                 && darkSeparator.blueComponent > 0.99
+                 && abs(darkSeparator.alphaComponent - 0.14) < 0.0001,
+                 "Dark separators must be a translucent white hairline")
+    precondition(lightSeparator.redComponent < 0.01 && lightSeparator.greenComponent < 0.01
+                 && lightSeparator.blueComponent < 0.01
+                 && abs(lightSeparator.alphaComponent - 0.12) < 0.0001,
+                 "Light separators must remain a translucent dark hairline")
     precondition(lightCardFill.redComponent > 0.99 && darkCardFill.redComponent > 0.99,
                  "Usage cards must use the launcher-matched gray surface")
     precondition(lightCardFill.alphaComponent > 0.15 && darkCardFill.alphaComponent > 0.04
@@ -2810,6 +2849,20 @@ if CommandLine.arguments.contains("--self-test") {
     }
     fixture.proxyRunningOverride = true
     fixture.refreshMenu(forcePanel: true)
+    let onlineRoot = fixture.popoverContainer.subviews.first {
+        $0.identifier?.rawValue == "overview-root"
+    }
+    let launcherSeparator = onlineRoot?.subviews.first {
+        $0.identifier?.rawValue == "launcher-separator"
+    }
+    precondition(launcherSeparator is PanelSeparatorView
+                 && launcherSeparator?.frame == NSRect(
+                    x: 12,
+                    y: fixture.launcherView().frame.height + 6,
+                    width: 296,
+                    height: 1
+                 ),
+                 "Proxy-on overview must use the fixed 1 pt appearance-aware separator")
     AppPreferences.store.set(0.0, forKey: "deepseekWeeklyBudget")
     let twoButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(twoButtons.count == 2)
