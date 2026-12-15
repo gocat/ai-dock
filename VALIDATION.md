@@ -2,6 +2,20 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 48 / 1.0.0-rc.27: native panel gap and translucent separator
+
+Local `build.sh` compiled, ad-hoc signed and passed all 12 self-test groups. New assertions lock the 5 pt menu-bar gap, the appearance-aware separator colors, its fixed 296×1 pt geometry, and its absence when the proxy is stopped. The dark separator resolves to white at 14% opacity; the light separator remains black at 12% opacity.
+
+Native-resolution verification used a 5120×2880 capture on the 2560×1440 menu-bar display. The status selection ended at row 55 and the panel's outer edge began at row 69, leaving 13 transparent pixels; the native reference capture measured the same 13 px gap. At a stable panel column, the separator rendered as two Retina pixels with RGB `92,116,145` over a `66,93,127` surface. That is exactly white at 14% opacity (`66×0.86+255×0.14≈92`, `93×0.86+255×0.14≈116`, `127×0.86+255×0.14≈145`). The native reference separator measured approximately 13–14% white. Runtime verification covered the current dark appearance; the light color is covered by the resolved-color self-test but still awaits a physical light-mode capture.
+
+## Build 47 / 1.0.0-rc.26: one light status-item selection
+
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item keeps its custom `NSStatusItem.view`, but pointer input now goes to one transparent click target above the status-item host. The view is excluded from hit testing, so the host cannot enter its own pressed state. The visible fill and click target share one 36×24 pt geometry and fixed window levels; self-tests lock the geometry, levels, hit testing and mouse-event ownership.
+
+Frame-by-frame screen recordings first exposed the actual defect: the host drew a darker, smaller press backdrop before the custom fill appeared, then the fill changed by a few recording pixels on release. After moving pointer input above the host, a complete close → mouse-down → open → mouse-up sequence showed one light fill appearing on the mouse-down frame, with no host backdrop and no release transition.
+
+Native-resolution verification used 5120×2880 captures on the 2560×1440 menu-bar display. With the closed state as baseline, the held, still-held and released captures each measured the fill at exactly `72×48` pixels (`36×24 pt` at 2×). The held and released captures are pixel-identical in the status-item region (`0` changed pixels). The fill uses a fixed white 18% color instead of resolving `labelColor` through the app appearance. This was verified in the current dark menu-bar appearance; a physical light-menu-bar switch remains pending.
+
 ## Build 46 / 1.0.0-rc.25: usage, preferences and status-item interaction
 
 Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The live Magpie endpoint reported `2.1158529969999975 USD`; Magpie's cached rate `6.688236` produced `¥14.15`, matching Magpie's own CLI. The running app's menu-bar description displayed the converted spend against the displayed CNY budget while retaining the canonical USD value.
