@@ -4,7 +4,7 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 47 / 1.0.0-rc.26: one light status-item selection
 
-Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item now handles left mouse-down/up through one app-local event path before `NSStatusBarButton` can enter its native highlighted state; the button cell's highlight and state masks are also empty. This removes the transient AppKit white flash and leaves only the custom capsule for both pressed and open states.
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item now uses the documented custom `NSStatusItem.view` instead of creating an `NSStatusBarButton`. Left mouse-down/up are handled by the custom item view plus the app-local event path, so AppKit's button press animation and transient white flash are not in the hierarchy at all. The custom view also exposes button accessibility semantics and an accessibility press action.
 
 The selection is fixed at 36×24 pt and drawn with a fixed white 18% fill instead of resolving `labelColor` through the app's light appearance. A runtime capture in light appearance over the current dark menu bar confirmed that the capsule is visibly lighter than its backdrop (center pixel changed from roughly RGB 96/113/147 to 126/140/168) and retains the same 36×24 pt geometry. The new self-test assertion verifies the fixed light fill independently of appearance.
 

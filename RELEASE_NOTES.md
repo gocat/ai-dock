@@ -1,6 +1,6 @@
 # December 15 update — build 47 / 1.0.0-rc.26
 
-- Unified the status-item selection highlight in code. Left mouse-down/up are intercepted before `NSStatusBarButton` receives them, and button-cell highlight masks are cleared, so AppKit no longer draws a transient white flash or a second, differently sized native highlight.
+- Replaced the status item's native `NSStatusBarButton` with the documented custom `NSStatusItem.view`. AppKit no longer participates in press drawing, so its press-grow animation can no longer change the white capsule size between mouse-down and open states.
 - Replaced the appearance-dependent selection fill with one fixed light capsule: 36×24 pt, white at 18% opacity. It stays light even when the app panel is in light appearance over a dark menu-bar backdrop.
 
 ---

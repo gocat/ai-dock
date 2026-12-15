@@ -592,9 +592,9 @@ func usageTrackFillColor(for appearance: NSAppearance) -> NSColor {
     }
     return resolved
 }
-func statusButtonScreenFrame(_ statusButton: NSStatusBarButton) -> NSRect? {
-    guard let window = statusButton.window else { return nil }
-    let frameInWindow = statusButton.convert(statusButton.bounds, to: nil)
+func statusItemViewScreenFrame(_ statusView: NSView) -> NSRect? {
+    guard let window = statusView.window else { return nil }
+    let frameInWindow = statusView.convert(statusView.bounds, to: nil)
     let frame = window.convertToScreen(frameInWindow)
     guard frame.width > 0, frame.height > 0 else { return nil }
     return frame
@@ -729,6 +729,40 @@ final class HoverButton: NSButton {
         cell?.drawInterior(withFrame: bounds, in: self)
     }
 }
+final class StatusItemView: NSView {
+    var onToggle: (() -> Void)?
+    var iconImage: NSImage? { didSet { needsDisplay = true } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let iconImage else { return }
+        let size = iconImage.size
+        let iconRect = NSRect(
+            x: (bounds.width - size.width) / 2,
+            y: (bounds.height - size.height) / 2,
+            width: size.width,
+            height: size.height
+        )
+        iconImage.draw(in: iconRect)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onToggle?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onToggle?()
+        return true
+    }
+}
 final class StatusSelectionFillView: NSView {
     // The menu-bar backdrop is independent of the app's light/dark appearance.
     // A fixed light fill avoids resolving labelColor to black in light mode.
@@ -765,9 +799,9 @@ final class StatusSelectionWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func show(around statusButton: NSStatusBarButton) {
-        guard let buttonFrame = statusButtonScreenFrame(statusButton) else { hide(); return }
-        let frame = centeredFrame(around: buttonFrame, size: Self.selectionSize)
+    func show(around statusView: NSView) {
+        guard let statusFrame = statusItemViewScreenFrame(statusView) else { hide(); return }
+        let frame = centeredFrame(around: statusFrame, size: Self.selectionSize)
         setFrame(frame, display: false)
         fillView.needsDisplay = true
         orderFrontRegardless()
@@ -843,10 +877,9 @@ final class StatusPanel: NSObject, NSWindowDelegate {
         chrome.setContentSize(storedContentSize)
         window.setContentSize(chrome.frame.size)
 
-        if let button = positioningView as? NSStatusBarButton,
-           let buttonFrame = statusButtonScreenFrame(button) {
+        if let itemFrame = statusItemViewScreenFrame(positioningView) {
             window.appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
-            anchorX = buttonFrame.midX
+            anchorX = itemFrame.midX
         } else {
             window.appearance = nil
             let accessibilityAnchor = positioningView.accessibilityFrame()
@@ -1163,7 +1196,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     enum UsageCardKind {
         case codex, ccSwitch, magpie
     }
-    var status: NSStatusItem!; var timer: Timer?
+    var status: NSStatusItem!; var statusItemView: StatusItemView!; var timer: Timer?
     let statusSelection = StatusSelectionWindow()
     // Test instrumentation: how many popover view builds actually happened.
     var panelBuildCount = 0
@@ -1269,22 +1302,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         status = NSStatusBar.system.statusItem(withLength: 20)
-        appearanceObserver = status.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+        let itemView = StatusItemView(frame: NSRect(x: 0, y: 0, width: 20, height: 24))
+        itemView.onToggle = { [weak self] in self?.togglePanel() }
+        status.view = itemView
+        statusItemView = itemView
+        appearanceObserver = itemView.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             self?.synchronizePanelAppearance(rebuildContent: true)
         }
         applicationAppearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             self?.synchronizePanelAppearance(rebuildContent: true)
         }
-        status.button?.isBordered = false
-        // Suppress AppKit's own status-button flash; the status capsule is the
-        // single custom-drawn highlight for both press and open states.
-        if let cell = status.button?.cell as? NSButtonCell {
-            cell.highlightsBy = []
-            cell.showsStateBy = []
-        }
-        status.button?.target = self
-        status.button?.action = #selector(togglePanel)
-        status.button?.sendAction(on: [.leftMouseUp])
         let controller = NSViewController()
         controller.view = popoverContainer
         popover.contentViewController = controller
@@ -1311,17 +1338,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
     func setStatusItemHighlighted(_ highlighted: Bool) {
-        guard highlighted, let button = status?.button else {
+        guard highlighted, let itemView = statusItemView else {
             statusSelection.hide()
             return
         }
-        statusSelection.show(around: button)
+        statusSelection.show(around: itemView)
     }
     private func synchronizePanelAppearance(rebuildContent: Bool) {
-        guard let button = status?.button else { return }
+        guard let itemView = statusItemView else { return }
         let appearance = vibrantPanelAppearance(matching: NSApp.effectiveAppearance)
         popover.window.appearance = appearance
-        if statusSelection.isVisible { statusSelection.show(around: button) }
+        if statusSelection.isVisible { statusSelection.show(around: itemView) }
         guard synchronizedPanelAppearance != appearance.name else { return }
         synchronizedPanelAppearance = appearance.name
         if rebuildContent, popover.isShown || settingsOpen {
@@ -1330,12 +1357,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func item(_ title: String, _ action: Selector? = nil) -> NSMenuItem { let i = NSMenuItem(title:title,action:action,keyEquivalent:"");i.target=self;return i }
     func updateStatusItem(state: ProbeState) {
-        guard let button = status?.button else { return }
+        guard let itemView = statusItemView else { return }
         let weeklyText = menuQuotaText
         let probeText = !proxyRunning ? L("代理应用未运行，未检测连通性")
             : checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败")
             : L("ChatGPT HTTPS 探测尚未完成")
-        button.title = ""
         let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         let previousLamp = displayedLamp
         displayedLamp = targetLamp
@@ -1343,8 +1369,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lampAnimationGeneration += 1
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 lampAnimationRunning = false
-                button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
-                                          persistentFailure: persistentProbeFailure(recentFailures))
+                itemView.iconImage = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
+                                                persistentFailure: persistentProbeFailure(recentFailures))
             } else {
                 lampAnimationRunning = true
                 let generation = lampAnimationGeneration
@@ -1352,16 +1378,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } else if !lampAnimationRunning {
             lampAnimationGeneration += 1
-            button.image = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
-                                      persistentFailure: persistentProbeFailure(recentFailures))
+            itemView.iconImage = statusIcon(remaining: menuRemaining, state: state, monochrome: monochrome,
+                                            persistentFailure: persistentProbeFailure(recentFailures))
         }
-        button.imagePosition = .imageOnly
         let googleText = probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)
         let description = proxyRunning
             ? "\(weeklyText); \(probeText); \(googleText). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
             : "\(weeklyText); \(probeText)"
-        button.toolTip = description
-        button.setAccessibilityLabel(description)
+        itemView.toolTip = description
+        itemView.setAccessibilityLabel(description)
+        itemView.setAccessibilityHelp(description)
     }
     private func animateStatusLamp(from: LampStyle, to: LampStyle, state: ProbeState, generation: Int) {
         let transitionFrames = Int(LampAnimationPlan.transitionDuration * LampAnimationPlan.framesPerSecond)
@@ -1373,11 +1399,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let persistentFailure = persistentProbeFailure(recentFailures)
         for frame in 0...totalFrames {
             DispatchQueue.main.asyncAfter(deadline: .now() + Double(frame) / LampAnimationPlan.framesPerSecond) { [weak self] in
-                guard let self, self.lampAnimationGeneration == generation, let button = self.status?.button else { return }
+                guard let self, self.lampAnimationGeneration == generation, let itemView = self.statusItemView else { return }
                 if frame == totalFrames {
                     self.lampAnimationRunning = false
-                    button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
-                                              persistentFailure: persistentFailure)
+                    itemView.iconImage = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
+                                                    persistentFailure: persistentFailure)
                     return
                 }
                 let transitionProgress = CGFloat(min(frame, transitionFrames)) / CGFloat(max(1, transitionFrames))
@@ -1390,9 +1416,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     alpha = 1
                 }
-                button.image = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
-                                          persistentFailure: persistentFailure, animatedLampColor: color,
-                                          animatedLampAlpha: alpha)
+                itemView.iconImage = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
+                                                persistentFailure: persistentFailure, animatedLampColor: color,
+                                                animatedLampAlpha: alpha)
             }
         }
     }
@@ -1512,9 +1538,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if needsImmediateContent {
             refreshMenu(forcePanel: true)
         }
-        if let button = status.button {
+        if let itemView = statusItemView {
             setStatusItemHighlighted(true)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.show(relativeTo: itemView.bounds, of: itemView, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
             // Show the cached page immediately. Rebuilding running-app state and
             // usage cards now happens after the window is already on screen.
@@ -2006,15 +2032,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func installStatusClickMonitors() {
         guard statusMouseMonitors.isEmpty else { return }
-        let statusButtonContainsMouse: () -> Bool = { [weak self] in
+        let statusItemContainsMouse: () -> Bool = { [weak self] in
             guard let self,
-                  let statusFrame = self.status?.button.flatMap(statusButtonScreenFrame) else { return false }
+                  let statusFrame = self.statusItemView.flatMap(statusItemViewScreenFrame) else { return false }
             return statusFrame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp], handler: { [weak self] event in
             guard let self else { return event }
             if event.type == .leftMouseDown {
-                if statusButtonContainsMouse() {
+                if statusItemContainsMouse() {
                     self.statusPointerIsDown = true
                     self.togglePanel()
                     return nil
@@ -2038,7 +2064,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] _ in
             guard let self, self.popover.isShown else { return }
             let point = NSEvent.mouseLocation
-            let statusFrame = self.status?.button.flatMap(statusButtonScreenFrame)
+            let statusFrame = self.statusItemView.flatMap(statusItemViewScreenFrame)
             let clickedStatus = statusFrame?.insetBy(dx: -2, dy: -2).contains(point) == true
             if clickedStatus || !self.popover.window.frame.contains(point) {
                 DispatchQueue.main.async { [weak self] in
