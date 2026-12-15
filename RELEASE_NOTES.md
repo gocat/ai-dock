@@ -1,7 +1,7 @@
 # December 15 update — build 47 / 1.0.0-rc.26
 
-- Replaced the status item's native `NSStatusBarButton` with the documented custom `NSStatusItem.view`. AppKit no longer participates in press drawing, so its press-grow animation can no longer change the white capsule size between mouse-down and open states.
-- Replaced the appearance-dependent selection fill with one fixed light capsule: 36×24 pt, white at 18% opacity. It stays light even when the app panel is in light appearance over a dark menu-bar backdrop.
+- Fixed the status-item selection at the event source. The visible 36×24 pt light fill and its transparent click target now share one geometry definition and sit above the status-item host, so the host never receives mouse-down and cannot draw its own darker, differently sized press backdrop.
+- The selection is now shown before any panel content work. Press, open, and release states all use the same 36×24 pt white 18% capsule; it stays light even when the app panel is in light appearance over a dark menu-bar backdrop.
 
 ---
 

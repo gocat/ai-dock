@@ -4,9 +4,11 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 47 / 1.0.0-rc.26: one light status-item selection
 
-Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item now uses the documented custom `NSStatusItem.view` instead of creating an `NSStatusBarButton`. Left mouse-down/up are handled by the custom item view plus the app-local event path, so AppKit's button press animation and transient white flash are not in the hierarchy at all. The custom view also exposes button accessibility semantics and an accessibility press action.
+Local `build.sh` compiled, ad-hoc signed and passed every self-test group. The status item keeps its custom `NSStatusItem.view`, but pointer input now goes to one transparent click target above the status-item host. The view is excluded from hit testing, so the host cannot enter its own pressed state. The visible fill and click target share one 36×24 pt geometry and fixed window levels; self-tests lock the geometry, levels, hit testing and mouse-event ownership.
 
-The selection is fixed at 36×24 pt and drawn with a fixed white 18% fill instead of resolving `labelColor` through the app's light appearance. A runtime capture in light appearance over the current dark menu bar confirmed that the capsule is visibly lighter than its backdrop (center pixel changed from roughly RGB 96/113/147 to 126/140/168) and retains the same 36×24 pt geometry. The new self-test assertion verifies the fixed light fill independently of appearance.
+Frame-by-frame screen recordings first exposed the actual defect: the host drew a darker, smaller press backdrop before the custom fill appeared, then the fill changed by a few recording pixels on release. After moving pointer input above the host, a complete close → mouse-down → open → mouse-up sequence showed one light fill appearing on the mouse-down frame, with no host backdrop and no release transition.
+
+Native-resolution verification used 5120×2880 captures on the 2560×1440 menu-bar display. With the closed state as baseline, the held, still-held and released captures each measured the fill at exactly `72×48` pixels (`36×24 pt` at 2×). The held and released captures are pixel-identical in the status-item region (`0` changed pixels). The fill uses a fixed white 18% color instead of resolving `labelColor` through the app appearance. This was verified in the current dark menu-bar appearance; a physical light-menu-bar switch remains pending.
 
 ## Build 46 / 1.0.0-rc.25: usage, preferences and status-item interaction
 

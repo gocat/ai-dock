@@ -607,6 +607,20 @@ func centeredFrame(around target: NSRect, size: NSSize) -> NSRect {
         height: size.height
     )
 }
+enum StatusSelectionGeometry {
+    // One geometry drives both the visible fill and its transparent click
+    // target. The status-item host is one level above `.statusBar`; the fill
+    // sits above the host and the click target above the fill.
+    static let size = NSSize(width: 36, height: 24)
+    static let selectionLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+    static let clickTargetLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+
+    static func frame(around statusView: NSView) -> NSRect? {
+        statusItemViewScreenFrame(statusView).map {
+            centeredFrame(around: $0, size: size)
+        }
+    }
+}
 final class PanelBackgroundView: NSVisualEffectView {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -730,7 +744,7 @@ final class HoverButton: NSButton {
     }
 }
 final class StatusItemView: NSView {
-    var onToggle: (() -> Void)?
+    var onAccessibilityPress: (() -> Void)?
     var iconImage: NSImage? { didSet { needsDisplay = true } }
 
     override init(frame frameRect: NSRect) {
@@ -740,7 +754,10 @@ final class StatusItemView: NSView {
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // The transparent status click target handles pointer input. Keeping this
+    // view out of hit testing prevents the status-item host from entering its
+    // own pressed state and drawing a second, differently sized backdrop.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let iconImage else { return }
@@ -754,12 +771,8 @@ final class StatusItemView: NSView {
         iconImage.draw(in: iconRect)
     }
 
-    override func mouseDown(with event: NSEvent) {
-        onToggle?()
-    }
-
     override func accessibilityPerformPress() -> Bool {
-        onToggle?()
+        onAccessibilityPress?()
         return true
     }
 }
@@ -774,14 +787,13 @@ final class StatusSelectionFillView: NSView {
     }
 }
 final class StatusSelectionWindow: NSPanel {
-    static let selectionSize = NSSize(width: 36, height: 24)
     private let fillView = StatusSelectionFillView(
-        frame: NSRect(origin: .zero, size: StatusSelectionWindow.selectionSize)
+        frame: NSRect(origin: .zero, size: StatusSelectionGeometry.size)
     )
 
     init() {
         super.init(
-            contentRect: NSRect(origin: .zero, size: Self.selectionSize),
+            contentRect: NSRect(origin: .zero, size: StatusSelectionGeometry.size),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -789,7 +801,7 @@ final class StatusSelectionWindow: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        level = .statusBar + 1
+        level = StatusSelectionGeometry.selectionLevel
         collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
@@ -800,8 +812,7 @@ final class StatusSelectionWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func show(around statusView: NSView) {
-        guard let statusFrame = statusItemViewScreenFrame(statusView) else { hide(); return }
-        let frame = centeredFrame(around: statusFrame, size: Self.selectionSize)
+        guard let frame = StatusSelectionGeometry.frame(around: statusView) else { hide(); return }
         setFrame(frame, display: false)
         fillView.needsDisplay = true
         orderFrontRegardless()
@@ -809,6 +820,55 @@ final class StatusSelectionWindow: NSPanel {
 
     func hide() {
         orderOut(nil)
+    }
+}
+final class StatusClickView: NSView {
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+}
+final class StatusClickWindow: NSPanel {
+    private let clickView = StatusClickView(
+        frame: NSRect(origin: .zero, size: StatusSelectionGeometry.size)
+    )
+
+    var onClick: (() -> Void)? {
+        get { clickView.onClick }
+        set { clickView.onClick = newValue }
+    }
+
+    init() {
+        super.init(
+            contentRect: NSRect(origin: .zero, size: StatusSelectionGeometry.size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        level = StatusSelectionGeometry.clickTargetLevel
+        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        ignoresMouseEvents = false
+        isReleasedWhenClosed = false
+        contentView = clickView
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func show(around statusView: NSView) {
+        guard let frame = StatusSelectionGeometry.frame(around: statusView) else {
+            orderOut(nil)
+            return
+        }
+        setFrame(frame, display: false)
+        clickView.frame = NSRect(origin: .zero, size: StatusSelectionGeometry.size)
+        orderFrontRegardless()
     }
 }
 final class StatusPanelWindow: NSPanel {
@@ -1198,6 +1258,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     var status: NSStatusItem!; var statusItemView: StatusItemView!; var timer: Timer?
     let statusSelection = StatusSelectionWindow()
+    let statusClickWindow = StatusClickWindow()
     // Test instrumentation: how many popover view builds actually happened.
     var panelBuildCount = 0
     var wakeCoalescer = RefreshCoalescer(minimumInterval: 10)
@@ -1230,7 +1291,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var budgetField: NSTextField?
     private var settingsClickMonitor: Any?
     private var statusMouseMonitors: [Any] = []
-    private var statusPointerIsDown = false
+    private var statusGeometryTimer: Timer?
     private var ccSwitchProcessSource: DispatchSourceProcess?
     private var ccSwitchProcessID: pid_t?
     private var magpieProcessSource: DispatchSourceProcess?
@@ -1303,7 +1364,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         status = NSStatusBar.system.statusItem(withLength: 20)
         let itemView = StatusItemView(frame: NSRect(x: 0, y: 0, width: 20, height: 24))
-        itemView.onToggle = { [weak self] in self?.togglePanel() }
+        itemView.onAccessibilityPress = { [weak self] in self?.togglePanel() }
+        statusClickWindow.onClick = { [weak self] in self?.togglePanel() }
         status.view = itemView
         statusItemView = itemView
         appearanceObserver = itemView.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
@@ -1332,6 +1394,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         trackRunningUsageApps()
         installSettingsClickMonitor()
         installStatusClickMonitors()
+        updateStatusClickWindow()
+        statusGeometryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.updateStatusClickWindow()
+        }
+        statusGeometryTimer?.tolerance = 0.2
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePanel() }
@@ -1343,6 +1410,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         statusSelection.show(around: itemView)
+    }
+    private func updateStatusClickWindow() {
+        guard let itemView = statusItemView else { return }
+        statusClickWindow.show(around: itemView)
     }
     private func synchronizePanelAppearance(rebuildContent: Bool) {
         guard let itemView = statusItemView else { return }
@@ -1530,6 +1601,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             popover.performClose(nil)
             return
         }
+        // Draw the selection before any content work. The first opening can
+        // need a full page build, and the status-item fill must not wait for it.
+        setStatusItemHighlighted(true)
         settingsOpen = false
         let needsImmediateContent = popoverContainer.subviews.isEmpty
             || popoverContainer.subviews.contains {
@@ -1539,7 +1613,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshMenu(forcePanel: true)
         }
         if let itemView = statusItemView {
-            setStatusItemHighlighted(true)
             popover.show(relativeTo: itemView.bounds, of: itemView, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
             // Show the cached page immediately. Rebuilding running-app state and
@@ -2032,37 +2105,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func installStatusClickMonitors() {
         guard statusMouseMonitors.isEmpty else { return }
-        let statusItemContainsMouse: () -> Bool = { [weak self] in
-            guard let self,
-                  let statusFrame = self.statusItemView.flatMap(statusItemViewScreenFrame) else { return false }
-            return statusFrame.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation)
-        }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp], handler: { [weak self] event in
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] event in
             guard let self else { return event }
-            if event.type == .leftMouseDown {
-                if statusItemContainsMouse() {
-                    self.statusPointerIsDown = true
-                    self.togglePanel()
-                    return nil
+            if self.popover.isShown, !self.popover.window.frame.contains(NSEvent.mouseLocation) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.popover.isShown else { return }
+                    self.popover.performClose(nil)
                 }
-                if self.popover.isShown, !self.popover.window.frame.contains(NSEvent.mouseLocation) {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.popover.isShown else { return }
-                        self.popover.performClose(nil)
-                    }
-                }
-                return event
-            }
-            if event.type == .leftMouseUp, self.statusPointerIsDown {
-                self.statusPointerIsDown = false
-                return nil
             }
             return event
         }) {
             statusMouseMonitors.append(local)
         }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown, handler: { [weak self] _ in
-            guard let self, self.popover.isShown else { return }
+            guard let self else { return }
             let point = NSEvent.mouseLocation
             let statusFrame = self.statusItemView.flatMap(statusItemViewScreenFrame)
             let clickedStatus = statusFrame?.insetBy(dx: -2, dy: -2).contains(point) == true
@@ -2287,7 +2343,7 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(vibrantPanelAppearance(matching: NSAppearance(named: .aqua)!).name == .vibrantLight)
     let selectionFrame = centeredFrame(
         around: NSRect(x: 975, y: 958, width: 22, height: 24),
-        size: StatusSelectionWindow.selectionSize
+        size: StatusSelectionGeometry.size
     )
     precondition(selectionFrame == NSRect(x: 968, y: 958, width: 36, height: 24),
                  "Status selection must stay centered on the actual status item")
@@ -2296,6 +2352,22 @@ if CommandLine.arguments.contains("--self-test") {
                  && selectionFill.blueComponent > 0.99 && selectionFill.alphaComponent > 0.15
                  && selectionFill.alphaComponent < 0.25,
                  "Status selection must use one fixed light fill independent of app appearance")
+    let selectionWindow = StatusSelectionWindow()
+    let clickWindow = StatusClickWindow()
+    precondition(selectionWindow.frame.size == StatusSelectionGeometry.size
+                 && clickWindow.frame.size == StatusSelectionGeometry.size,
+                 "Status fill and click target must share one fixed geometry")
+    precondition(selectionWindow.ignoresMouseEvents && !clickWindow.ignoresMouseEvents,
+                 "Only the transparent click target may receive pointer input")
+    precondition(StatusSelectionGeometry.clickTargetLevel.rawValue
+                 == StatusSelectionGeometry.selectionLevel.rawValue + 1,
+                 "The click target must stay above the visible fill")
+    precondition(selectionWindow.level == StatusSelectionGeometry.selectionLevel
+                 && clickWindow.level == StatusSelectionGeometry.clickTargetLevel,
+                 "Status windows must use the shared levels")
+    let statusView = StatusItemView(frame: NSRect(x: 0, y: 0, width: 20, height: 24))
+    precondition(statusView.hitTest(NSPoint(x: 10, y: 12)) == nil,
+                 "The status-item host must never enter its own pressed state")
     let fixture = App()
     AppPreferences.resetTestStore()
     let savedBudget = AppPreferences.store.object(forKey: "deepseekWeeklyBudget")
