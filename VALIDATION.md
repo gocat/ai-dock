@@ -4,6 +4,8 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 49 / 1.0.0-rc.28: persistent VPN launcher and Magpie allowance
 
+Follow-up: 14 self-test groups pass including the optional labelled allowance format. A loopback mock of Magpie's quota response verified pinned provider selection with a shared USD balance and an upstream timestamp. Offscreen AppKit renders showed the shared-pool label alongside the budget in both languages. No real provider configuration or end-to-end upstream balance was verified.
+
 Freshness checks cover fractional RFC 3339 timestamps with offsets, fallback to the cache time, invalid timestamps, the 15-minute boundary and suppression of expired amounts in the tooltip. A simulated 503 on the quotas endpoint left both today's and the week's usage intact.
 
 Local build, signature verification and 13 self-test groups passed. Offscreen AppKit renders covered the round VPN launcher with the proxy stopped and running, both languages, light and dark appearances, and the four-button layout. Live Magpie accepted Monday-to-today queries and returned usage with unpriced calls and no matching allowance. A loopback fixture verified the separate balance and weekly totals with two provider keys. A live upstream balance remains unverified pending provider configuration. No VPN connection was initiated.

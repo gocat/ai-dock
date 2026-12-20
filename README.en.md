@@ -94,6 +94,14 @@ AI Dock opens `~/.cc-switch/cc-switch.db` read-only and aggregates `proxy_reques
 
 Provider balances retain their original currency. Custom providers may need a Balance URL and Balance field in Magpie. Unmatched balances are unknown. The separate weekly budget resets Monday at local midnight and uses estimated costs. Unpriced requests keep their counts and tokens but suppress incomplete spending totals and budget percentages. The budget is stored in USD and displayed in CNY in Chinese using Magpie's cached exchange rate.
 
+Optional: for an authorized read-only provider endpoint, the following Magpie Balance field passes through the original RFC 3339 timestamp (without `@`) and distinguishes shared pools from personal allowances:
+
+```text
+Remaining: remaining; Unit: unit; Scope: scope; Status: status; Updated: updated_at
+```
+
+Supported units are `CNY`, `USD`, `credits` and `tokens`. Scope is `shared_pool`, `individual` or `unknown`. Only fresh `ok` readings display amounts. A `stale` status or a sample at least 15 minutes old prompts a refresh. Missing values are not treated as zero. Plain balances still work.
+
 Language, latency threshold, monochrome mode, sound, and a bookmark for the selected app are stored locally. Launch at login is opt-in and managed by the system login-item service. The app does not change login credentials or network settings. This describes the app's code, not a complete traffic audit of the Codex CLI or system dependencies.
 
 ## Performance and limitations

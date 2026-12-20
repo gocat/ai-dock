@@ -287,8 +287,54 @@ struct MagpieAllowance {
     let windows: [String]
     var readAt: Date?
     var cached = false
+    var upstream: Upstream?
 
-    // This is Magpie's read time, not the vendor's sampling time.
+    // Magpie joins labelled Balance Field expressions into a single balance
+    // string. Opt in with this exact field sequence; leave plain balances alone.
+    struct Upstream {
+        static let labels = ["Remaining", "Unit", "Scope", "Status", "Updated"]
+        let amount: String
+        let unit: String
+        let scope: String
+        let sampledAt: Date
+        let stale: Bool
+
+        init?(_ text: String) {
+            let parts = text.components(separatedBy: " · ")
+            guard parts.count == Self.labels.count else { return nil }
+            var fields = [String]()
+            for (label, part) in zip(Self.labels, parts) {
+                guard part.hasPrefix(label + " ") else { return nil }
+                fields.append(String(part.dropFirst(label.count + 1)))
+            }
+            guard let value = Double(fields[0]), value.isFinite,
+                  ["CNY", "USD", "credits", "tokens"].contains(fields[1]),
+                  ["shared_pool", "individual", "unknown"].contains(fields[2]),
+                  ["ok", "stale"].contains(fields[3]),
+                  let date = MagpieAllowance.timestamp(fields[4]) else { return nil }
+            unit = fields[1]
+            scope = fields[2]
+            stale = fields[3] == "stale"
+            sampledAt = date
+            switch unit {
+            case "CNY": amount = "¥" + fields[0]
+            case "USD": amount = "$" + fields[0]
+            default:
+                let count = fields[0].hasSuffix(".00") ? String(fields[0].dropLast(3)) : fields[0]
+                amount = "\(count) \(unit)"
+            }
+        }
+
+        var scopeText: String {
+            switch scope {
+            case "shared_pool": return T("共享池", "Shared pool")
+            case "individual": return T("个人额度", "Individual allowance")
+            default: return T("归属未确认", "Scope unconfirmed")
+            }
+        }
+    }
+
+    // Both the gateway read time and the optional upstream sample use RFC 3339.
     private static func timestamp(_ value: Any?) -> Date? {
         guard let text = value as? String else { return nil }
         return (try? Date(text, strategy: .iso8601))
@@ -297,21 +343,36 @@ struct MagpieAllowance {
 
     func isStale(at now: Date) -> Bool {
         // Three missed five-minute refreshes. Never date a cached reading from now.
+        if let upstream {
+            let age = now.timeIntervalSince(upstream.sampledAt)
+            if upstream.stale || age >= 15 * 60 || age < -60 { return true }
+        }
         guard let readAt else { return cached }
         return now.timeIntervalSince(readAt) >= 15 * 60
     }
 
     var readTimeText: String {
-        guard let readAt else { return T("Magpie 读取时间未知", "Magpie read time unknown") }
         let formatter = DateFormatter()
         formatter.dateFormat = "M/d HH:mm"
-        let time = formatter.string(from: readAt)
-        return cached ? T("Magpie 缓存于 \(time)", "Magpie cache: \(time)")
-                      : T("Magpie 读取于 \(time)", "Magpie read: \(time)")
+        var text = T("Magpie 读取时间未知", "Magpie read time unknown")
+        if let readAt {
+            let time = formatter.string(from: readAt)
+            text = cached ? T("Magpie 缓存于 \(time)", "Magpie cache: \(time)")
+                          : T("Magpie 读取于 \(time)", "Magpie read: \(time)")
+        }
+        if let upstream {
+            let sample = formatter.string(from: upstream.sampledAt)
+            text += "\n" + upstream.scopeText + " · " + T("上游采样于 \(sample)", "Upstream sample: \(sample)")
+        }
+        return text
     }
 
     var summary: String {
         if isStale(at: Date()) { return T("余量待更新", "Update due") }
+        if let upstream {
+            if upstream.scope == "shared_pool" { return T("共享 \(upstream.amount)", "Pool \(upstream.amount)") }
+            if upstream.unit == "credits" || upstream.unit == "tokens" { return upstream.amount }
+        }
         if let balance { return T("余额 \(balance)", "Balance \(balance)") }
         return windows.first ?? "—"
     }
@@ -359,13 +420,20 @@ struct MagpieAllowance {
             let percent = Int(remaining.rounded())
             return T("\(name) 余 \(percent)%", "\(name) \(percent)% left")
         }
-        let balance = amount.flatMap { ["", "—", "null"].contains($0.lowercased()) ? nil : $0 }
+        var balance = amount.flatMap { ["", "—", "null"].contains($0.lowercased()) ? nil : $0 }
+        var upstream: Upstream?
+        if let amount, amount.hasPrefix("Remaining "),
+           (amount.contains(" · Unit ") || amount.contains(" · Updated ")) {
+            guard let sample = Upstream(amount) else { return nil }
+            balance = sample.amount
+            upstream = sample
+        }
         guard balance != nil || !windows.isEmpty else { return nil }
         let asOf = timestamp(row["asOf"])
         let readAt = timestamp(row["readAt"]) ?? asOf
         guard readAt != nil || (row["readAt"] == nil && row["asOf"] == nil) else { return nil }
         return MagpieAllowance(provider: provider, balance: balance, windows: windows,
-                                readAt: readAt, cached: asOf != nil)
+                                readAt: readAt, cached: asOf != nil, upstream: upstream)
     }
 }
 struct MagpieUsageSnapshot {
@@ -2954,6 +3022,30 @@ if CommandLine.arguments.contains("--self-test") {
     emptyWallet["balance"] = "$0.00"
     emptyWallet["last"] = true
     precondition(MagpieAllowance.read(["data": [relay, emptyWallet]], usage: activity)?.balance == "$0.00")
+    let sampleNow = Date()
+    func sample(_ amount: String, _ unit: String, scope: String = "shared_pool",
+                status: String = "ok", age: Double = 0) -> MagpieAllowance? {
+        var row = relay
+        row["readAt"] = sampleNow.ISO8601Format()
+        let updated = sampleNow.addingTimeInterval(-age).ISO8601Format()
+        row["balance"] = "Remaining \(amount) · Unit \(unit) · Scope \(scope) · Status \(status) · Updated \(updated)"
+        return MagpieAllowance.read(["data": [row]], usage: activity)
+    }
+    let pool = sample("0.00", "CNY")!
+    precondition(pool.summary == "共享 ¥0.00" && pool.readTimeText.contains("上游采样于"))
+    precondition(sample("4.25", "USD", scope: "individual")?.summary == "余额 $4.25")
+    precondition(sample("12.50", "credits", scope: "unknown")?.summary == "12.50 credits")
+    precondition(sample("500.00", "tokens")?.summary == "共享 500 tokens")
+    precondition(sample("—", "CNY") == nil && sample("nan", "USD") == nil)
+    precondition(sample("0.00", "USD", status: "unavailable") == nil)
+    precondition(sample("1.00", "USD", status: "stale")?.summary == "余量待更新")
+    precondition(sample("1.00", "CNY", age: 901)?.isStale(at: sampleNow) == true)
+    precondition(sample("1.00", "CNY", age: -120)?.isStale(at: sampleNow) == true)
+    precondition(sample("5.00", "unknown") == nil)
+    L10n.override = "en"
+    precondition(pool.summary == "Pool ¥0.00" && pool.readTimeText.contains("Upstream sample"))
+    L10n.override = "zh-Hans"
+    print("PASS: provider scope and units, real zero, unknown values, upstream freshness independent of Magpie")
     let plan: [String: Any] = ["provider": "relay", "kind": "plan", "windows": [
         ["name": "stale", "remaining": 100.0, "notReadSince": "2026-12-01"],
         ["name": "Weekly", "remaining": 42.0]

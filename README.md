@@ -69,6 +69,14 @@ cc-switch 运行期间，AI Dock 以只读方式读取 `~/.cc-switch/cc-switch.d
 
 **余额和预算分开计算。** 上游余额沿用供应商的币种；自定义供应商需要先在 Magpie 中配置余额查询地址和字段。无法匹配时不猜测余额。共享周预算使用本地估算花费，每周一 00:00 重置；有未定价请求时保留调用和 token 数，暂停计算不完整的预算比例。预算按美元保存，中文界面按 Magpie 缓存汇率换算成人民币。
 
+可选：若上游提供只读余额接口且已验证访问权限，Magpie 的 Balance field 可以按以下顺序传递余额、单位、归属、状态和上游采样时间（RFC 3339，保留原始字符串，不加 `@`）：
+
+```text
+Remaining: remaining; Unit: unit; Scope: scope; Status: status; Updated: updated_at
+```
+
+支持 `CNY`、`USD`、`credits` 和 `tokens`。`shared_pool` 单独标为共享；`individual` 表示个人，`unknown` 不推断归属。`status=ok` 且采样未过期才显示数值，`stale` 或采样满 15 分钟提示更新。缺字段和不可用状态不计为零。原有普通余额格式仍可用。
+
 连通性每 30 秒独立检测一次：
 
 | 目标 | 地址 | 成功条件 |
