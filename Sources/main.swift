@@ -288,6 +288,33 @@ struct MagpieAllowance {
     var readAt: Date?
     var cached = false
     var upstream: Upstream?
+    var monthly: MonthlyQuota?
+
+    // Magpie marks statistics-only groups as aside. Only the configured
+    // monthly group represents this balance, not every auxiliary window.
+    struct MonthlyQuota {
+        let remaining: Double
+        let resetsAt: Date
+
+        init?(_ spans: [[String: Any]]) {
+            let matches = spans.filter { $0["name"] as? String == "relaymonth" }
+            guard matches.count == 1, let span = matches.first,
+                  span["group"] as? Bool == true, span["aside"] as? Bool == true,
+                  span["notReadSince"] == nil, span["unlimited"] as? Bool != true,
+                  span["text"] as? Bool != true,
+                  let percent = span["remaining"] as? NSNumber,
+                  CFGetTypeID(percent) != CFBooleanGetTypeID(), (0...100).contains(percent.doubleValue),
+                  let reset = MagpieAllowance.timestamp(span["resetsAt"]) else { return nil }
+            remaining = percent.doubleValue / 100
+            resetsAt = reset
+        }
+    }
+
+    func currentMonth(at now: Date) -> MonthlyQuota? {
+        guard let monthly, let readAt, readAt.timeIntervalSince(now) <= 60,
+              !isStale(at: now), monthly.resetsAt > now else { return nil }
+        return monthly
+    }
 
     // Magpie joins labelled Balance Field expressions into a single string.
     // Scope is optional: a wallet need not provide member allocations.
@@ -412,7 +439,9 @@ struct MagpieAllowance {
               (row["readError"] as? String ?? "").isEmpty,
               row["readDeferred"] as? Bool != true else { return nil }
         let amount = (row["balance"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let windows = (row["windows"] as? [[String: Any]] ?? []).compactMap { span -> String? in
+        let spans = row["windows"] as? [[String: Any]] ?? []
+        let monthly = MonthlyQuota(spans)
+        let windows = spans.compactMap { span -> String? in
             guard span["notReadSince"] == nil, span["aside"] as? Bool != true,
                   span["text"] as? Bool != true, span["unlimited"] as? Bool != true,
                   let name = span["name"] as? String else { return nil }
@@ -432,12 +461,12 @@ struct MagpieAllowance {
             balance = sample.amount
             upstream = sample
         }
-        guard balance != nil || !windows.isEmpty else { return nil }
+        guard balance != nil || !windows.isEmpty || monthly != nil else { return nil }
         let asOf = timestamp(row["asOf"])
         let readAt = timestamp(row["readAt"]) ?? asOf
         guard readAt != nil || (row["readAt"] == nil && row["asOf"] == nil) else { return nil }
         return MagpieAllowance(provider: provider, balance: balance, windows: windows,
-                                readAt: readAt, cached: asOf != nil, upstream: upstream)
+                                readAt: readAt, cached: asOf != nil, upstream: upstream, monthly: monthly)
     }
 }
 struct MagpieUsageSnapshot {
@@ -874,6 +903,22 @@ final class UsageCardView: NSView {
     }
 }
 final class UsageTrackBackgroundView: NSView {
+    convenience init(y: CGFloat, remaining: Double, description: String) {
+        self.init(frame: NSRect(x: 18, y: y, width: 272, height: 6))
+        toolTip = description
+        setAccessibilityElement(true)
+        setAccessibilityRole(.progressIndicator)
+        setAccessibilityLabel(description)
+        setAccessibilityValue(remaining)
+        setAccessibilityMinValue(0)
+        setAccessibilityMaxValue(1)
+        let fill = NSView(frame: NSRect(x: 0, y: 0, width: bounds.width * remaining, height: bounds.height))
+        fill.wantsLayer = true
+        fill.layer?.cornerRadius = bounds.height / 2
+        fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
+        addSubview(fill)
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
@@ -1963,7 +2008,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // starts at 56 pt; otherwise it sits 8 pt above the popover edge.
         let baseCardY: CGFloat = proxyRunning ? 56 : 8
         let baseHeight: CGFloat = proxyRunning ? 168 : 126
-        let height = baseHeight + CGFloat(max(0, cards.count - 1)) * 74
+        let month = cards.contains(.magpie) ? magpieUsage.allowance?.currentMonth(at: Date()) : nil
+        let magpieExtra: CGFloat = month != nil && sharedBudgetRemaining != nil ? 30 : 0
+        let height = baseHeight + CGFloat(max(0, cards.count - 1)) * 74 + magpieExtra
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
@@ -1975,14 +2022,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         for (index, card) in cards.enumerated() {
-            let y = baseCardY + CGFloat(cards.count - 1 - index) * 74
+            // Magpie is the bottom card. A second track pushes the other cards up.
+            let y = baseCardY + CGFloat(cards.count - 1 - index) * 74 + (card == .magpie ? 0 : magpieExtra)
             switch card {
             case .codex:
                 addCodexCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
             case .ccSwitch:
                 addCCSwitchUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
             case .magpie:
-                addMagpieUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+                addMagpieUsageCard(to: view, y: y, month: month, extraHeight: magpieExtra,
+                                   label: { label($0, $1, $2, $3, $4, $5, $6) })
             }
         }
 
@@ -2057,8 +2106,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         detail.toolTip = details.joined(separator:"\n")
         detail.setAccessibilityLabel(details.joined(separator:"；"))
     }
-    private func addSourceCard(to view: NSView, identifier: String, y: CGFloat) {
-        let card = UsageCardView(frame:NSRect(x:6,y:y,width:296,height:66))
+    private func addSourceCard(to view: NSView, identifier: String, y: CGFloat, height: CGFloat = 66) {
+        let card = UsageCardView(frame:NSRect(x:6,y:y,width:296,height:height))
         card.identifier = NSUserInterfaceItemIdentifier(identifier)
         view.addSubview(card)
     }
@@ -2078,14 +2127,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         value.alignment = .right
         if let remaining = remaining {
             value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))", "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
-            track.addSubview(fill)
-            view.addSubview(track)
+            let description = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
+            view.addSubview(UsageTrackBackgroundView(y: y + 31, remaining: remaining, description: description))
         } else {
             value.setAccessibilityLabel(T("cc-switch 今日花费 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "cc-switch spend today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
         }
@@ -2128,33 +2171,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         detail.toolTip = tip.joined(separator: "\n")
         detail.setAccessibilityLabel(tip.joined(separator: "；"))
     }
-    private func addMagpieUsageCard(to view: NSView, y: CGFloat,
+    private func addMagpieUsageCard(to view: NSView, y: CGFloat, month: MagpieAllowance.MonthlyQuota?, extraHeight: CGFloat,
                                     label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        addSourceCard(to: view, identifier: "magpie-usage-card", y: y)
+        addSourceCard(to: view, identifier: "magpie-usage-card", y: y, height: 66 + extraHeight)
         let titleColor: NSColor = magpieUsage.available ? .labelColor : .secondaryLabelColor
         let allowance = magpieUsage.allowance
         let remaining = sharedBudgetRemaining
         let budgetText = remaining.map { T("周预算余 \(Int(($0 * 100).rounded()))%", "Budget \(Int(($0 * 100).rounded()))% left") }
-        let showBoth = allowance != nil && remaining != nil
+        let showBoth = month != nil || (allowance != nil && remaining != nil)
+        let headerY = y + 34 + extraHeight
         let title = label(showBoth ? "Magpie" : T("Magpie · 用量", "Magpie · usage"),
-                          16, y + 34, showBoth ? 62 : 116, 13, titleColor, .semibold)
+                          16, headerY, showBoth ? 62 : 116, 13, titleColor, .semibold)
         let valueText = allowance?.summary ?? budgetText ?? T("余额 —", "Balance —")
-        let value = label(valueText, showBoth ? 78 : 132, y + 34, showBoth ? 110 : 160, 12, .aidockSecondary, .medium)
+        let value = label(valueText, showBoth ? 78 : 132, headerY, showBoth ? 110 : 160, 12, .aidockSecondary, .medium)
         value.alignment = showBoth ? .left : .right
         value.lineBreakMode = .byTruncatingTail
+        if let month {
+            let percent = Int((month.remaining * 100).rounded())
+            let text = T("月额度余 \(percent)%", "Month \(percent)% left")
+            let monthlyLabel = label(text, 188, headerY, 104, 11, .aidockSecondary, .medium)
+            monthlyLabel.alignment = .right
+            let reset = month.resetsAt.formatted(date: .abbreviated, time: .shortened)
+            let description = T("本月额度剩余 \(percent)%，\(reset) 重置", "Monthly quota: \(percent)% remaining, resets \(reset)")
+            monthlyLabel.toolTip = description
+            let track = UsageTrackBackgroundView(y: headerY - 3, remaining: month.remaining, description: description)
+            track.identifier = NSUserInterfaceItemIdentifier("magpie-monthly-quota")
+            view.addSubview(track)
+        }
         if let remaining, let budgetText {
             let budgetLabel = showBoth ? label(budgetText, 188, y + 34, 104, 11, .aidockSecondary, .regular) : value
             budgetLabel.alignment = .right
             budgetLabel.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))",
                                                 "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
-            track.addSubview(fill)
-            view.addSubview(track)
+            let description = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
+            view.addSubview(UsageTrackBackgroundView(y: y + 31, remaining: remaining, description: description))
         }
         var parts: [String] = []
         if !magpieUsage.available {
@@ -3062,6 +3112,40 @@ if CommandLine.arguments.contains("--self-test") {
         ["name": "Weekly", "remaining": 42.0]
     ]]
     precondition(MagpieAllowance.read(["data": [plan]], usage: activity)?.windows == ["Weekly 余 42%"])
+    let monthReset = sampleNow.addingTimeInterval(86400)
+    let monthWindow: [String: Any] = ["name": "relaymonth", "group": true, "aside": true,
+                                     "remaining": 37.5, "resetsAt": monthReset.ISO8601Format()]
+    func monthlySample(_ changes: [String: Any] = [:]) -> MagpieAllowance? {
+        var row = matching
+        row["readAt"] = sampleNow.ISO8601Format()
+        row["windows"] = [monthWindow.merging(changes) { _, replacement in replacement }]
+        return MagpieAllowance.read(["data": [unrelated, row]], usage: keyedActivity)
+    }
+    let monthly = monthlySample()!
+    precondition(monthly.currentMonth(at: sampleNow)?.remaining == 0.375 && monthly.windows.isEmpty)
+    precondition(monthlySample(["remaining": 0])?.currentMonth(at: sampleNow)?.remaining == 0)
+    precondition(monthlySample(["remaining": 100])?.currentMonth(at: sampleNow)?.remaining == 1)
+    precondition(monthly.currentMonth(at: sampleNow.addingTimeInterval(901)) == nil)
+    for invalid: [String: Any] in [["name": "other"], ["group": false], ["aside": false], ["notReadSince": "old"],
+                                   ["remaining": true], ["remaining": -1], ["remaining": 101], ["remaining": NSNull()],
+                                   ["unlimited": true], ["resetsAt": sampleNow.ISO8601Format()]] {
+        precondition(monthlySample(invalid)?.currentMonth(at: sampleNow) == nil)
+    }
+    fixture.magpieUsage.allowance = monthly
+    for budget in [0.0, 10.0] {
+        AppPreferences.store.set(budget, forKey: "deepseekWeeklyBudget")
+        let panel = fixture.dashboardView(state: .normal)
+        let tracks = panel.subviews.compactMap { $0 as? UsageTrackBackgroundView }
+        let monthTrack = tracks.first { $0.identifier?.rawValue == "magpie-monthly-quota" }!
+        precondition(monthTrack.subviews.first?.frame.width == 272 * 0.375)
+        precondition(tracks.count == (budget == 0 ? 1 : 2))
+        precondition(panel.frame.height == (budget == 0 ? 168 : 198))
+        precondition(tracks.allSatisfy { $0 === monthTrack || !$0.frame.intersects(monthTrack.frame) })
+        let fields = panel.subviews.compactMap { $0 as? NSTextField }
+        precondition(fields.contains { $0.stringValue == "月额度余 38%" })
+        precondition(fields.contains { $0.stringValue == "余额 ¥30.84" })
+    }
+    print("PASS: Magpie monthly statistics, bounds, reset, expiry and separate weekly budget track")
     fixture.magpieUsage.allowance = allowance
     for language in ["en", "zh-Hans"] {
         L10n.override = language
