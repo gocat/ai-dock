@@ -1,3 +1,11 @@
+# Local candidate — build 49 / 1.0.0-rc.28
+
+- The round VPN launcher stays visible even when the selected app is closed. Click to open it, or choose a local app if the previous selection is unavailable. Connectivity and its separator still hide when the app stops.
+- Magpie's provider balance or plan allowance is separate from the weekly budget. AI Dock matches local usage with quota cards and leaves ambiguous or failed readings unknown.
+- Both budget sources now start on Monday at local midnight. Unpriced Magpie calls no longer produce a misleading full budget or zero total.
+
+---
+
 # December 15 update — build 48 / 1.0.0-rc.27
 
 - Moved the panel's outer edge from 9 pt to 5 pt below the menu bar. Native-resolution captures now show the same 13 px gap between the status selection and panel edge as the native menu reference.

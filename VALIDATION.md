@@ -2,6 +2,10 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 49 / 1.0.0-rc.28: persistent VPN launcher and Magpie allowance
+
+Local build, signature verification and 13 self-test groups passed. Offscreen AppKit renders covered the round VPN launcher with the proxy stopped and running, both languages, light and dark appearances, and the four-button layout. Live Magpie accepted Monday-to-today queries and returned usage with unpriced calls and no matching allowance. A loopback fixture verified the separate balance and weekly totals with two provider keys. A live upstream balance remains unverified pending provider configuration. No VPN connection was initiated.
+
 ## Build 48 / 1.0.0-rc.27: native panel gap and translucent separator
 
 Local `build.sh` compiled, ad-hoc signed and passed all 12 self-test groups. New assertions lock the 5 pt menu-bar gap, the appearance-aware separator colors, its fixed 296×1 pt geometry, and its absence when the proxy is stopped. The dark separator resolves to white at 14% opacity; the light separator remains black at 12% opacity.
