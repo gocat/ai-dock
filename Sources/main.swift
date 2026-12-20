@@ -289,10 +289,9 @@ struct MagpieAllowance {
     var cached = false
     var upstream: Upstream?
 
-    // Magpie joins labelled Balance Field expressions into a single balance
-    // string. Opt in with this exact field sequence; leave plain balances alone.
+    // Magpie joins labelled Balance Field expressions into a single string.
+    // Scope is optional: a wallet need not provide member allocations.
     struct Upstream {
-        static let labels = ["Remaining", "Unit", "Scope", "Status", "Updated"]
         let amount: String
         let unit: String
         let scope: String
@@ -300,27 +299,32 @@ struct MagpieAllowance {
         let stale: Bool
 
         init?(_ text: String) {
-            let parts = text.components(separatedBy: " · ")
-            guard parts.count == Self.labels.count else { return nil }
-            var fields = [String]()
-            for (label, part) in zip(Self.labels, parts) {
-                guard part.hasPrefix(label + " ") else { return nil }
-                fields.append(String(part.dropFirst(label.count + 1)))
+            var fields = [String: String]()
+            for part in text.components(separatedBy: " · ") {
+                let pair = part.split(separator: " ", maxSplits: 1)
+                guard pair.count == 2 else { return nil }
+                let label = String(pair[0])
+                guard ["Remaining", "Unit", "Scope", "Status", "Updated"].contains(label),
+                      fields[label] == nil else { return nil }
+                fields[label] = String(pair[1])
             }
-            guard let value = Double(fields[0]), value.isFinite,
-                  ["CNY", "USD", "credits", "tokens"].contains(fields[1]),
-                  ["shared_pool", "individual", "unknown"].contains(fields[2]),
-                  ["ok", "stale"].contains(fields[3]),
-                  let date = MagpieAllowance.timestamp(fields[4]) else { return nil }
-            unit = fields[1]
-            scope = fields[2]
-            stale = fields[3] == "stale"
+            // Sub2API uses -1 for unlimited, not a negative wallet balance.
+            // Magpie renders a missing configured field as an em dash.
+            let scopeValue = fields["Scope"] ?? "unknown"
+            guard let raw = fields["Remaining"], let value = Double(raw), value.isFinite, value >= 0,
+                  let unit = fields["Unit"], ["CNY", "USD", "credits", "tokens"].contains(unit),
+                  ["shared_pool", "individual", "unknown", "—"].contains(scopeValue),
+                  let status = fields["Status"], ["ok", "stale"].contains(status),
+                  let date = MagpieAllowance.timestamp(fields["Updated"]) else { return nil }
+            self.unit = unit
+            scope = scopeValue == "—" ? "unknown" : scopeValue
+            stale = status == "stale"
             sampledAt = date
             switch unit {
-            case "CNY": amount = "¥" + fields[0]
-            case "USD": amount = "$" + fields[0]
+            case "CNY": amount = "¥" + raw
+            case "USD": amount = "$" + raw
             default:
-                let count = fields[0].hasSuffix(".00") ? String(fields[0].dropLast(3)) : fields[0]
+                let count = raw.hasSuffix(".00") ? String(raw.dropLast(3)) : raw
                 amount = "\(count) \(unit)"
             }
         }
@@ -3023,12 +3027,13 @@ if CommandLine.arguments.contains("--self-test") {
     emptyWallet["last"] = true
     precondition(MagpieAllowance.read(["data": [relay, emptyWallet]], usage: activity)?.balance == "$0.00")
     let sampleNow = Date()
-    func sample(_ amount: String, _ unit: String, scope: String = "shared_pool",
+    func sample(_ amount: String, _ unit: String, scope: String? = "shared_pool",
                 status: String = "ok", age: Double = 0) -> MagpieAllowance? {
         var row = relay
         row["readAt"] = sampleNow.ISO8601Format()
         let updated = sampleNow.addingTimeInterval(-age).ISO8601Format()
-        row["balance"] = "Remaining \(amount) · Unit \(unit) · Scope \(scope) · Status \(status) · Updated \(updated)"
+        let scopeField = scope.map { " · Scope \($0)" } ?? ""
+        row["balance"] = "Remaining \(amount) · Unit \(unit)\(scopeField) · Status \(status) · Updated \(updated)"
         return MagpieAllowance.read(["data": [row]], usage: activity)
     }
     let pool = sample("0.00", "CNY")!
@@ -3042,6 +3047,12 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(sample("1.00", "CNY", age: 901)?.isStale(at: sampleNow) == true)
     precondition(sample("1.00", "CNY", age: -120)?.isStale(at: sampleNow) == true)
     precondition(sample("5.00", "unknown") == nil)
+    let wallet = sample("0.00", "USD", scope: nil)
+    precondition(wallet?.summary == "余额 $0.00" && wallet?.upstream?.scope == "unknown")
+    precondition(sample("8.25", "CNY", scope: "—")?.summary == "余额 ¥8.25")
+    precondition(sample("-1.00", "USD", scope: nil) == nil)
+    precondition(sample("5.00", "USD", scope: "unknown · Unit CNY") == nil)
+    precondition(sample("12.00", "USD", scope: nil, status: "unavailable") == nil)
     L10n.override = "en"
     precondition(pool.summary == "Pool ¥0.00" && pool.readTimeText.contains("Upstream sample"))
     L10n.override = "zh-Hans"
