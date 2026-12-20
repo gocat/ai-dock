@@ -4,6 +4,8 @@ Status: source repository is public. The local 1.0 candidate is not a final rele
 
 ## Build 49 / 1.0.0-rc.28: persistent VPN launcher and Magpie allowance
 
+Freshness checks cover fractional RFC 3339 timestamps with offsets, fallback to the cache time, invalid timestamps, the 15-minute boundary and suppression of expired amounts in the tooltip. A simulated 503 on the quotas endpoint left both today's and the week's usage intact.
+
 Local build, signature verification and 13 self-test groups passed. Offscreen AppKit renders covered the round VPN launcher with the proxy stopped and running, both languages, light and dark appearances, and the four-button layout. Live Magpie accepted Monday-to-today queries and returned usage with unpriced calls and no matching allowance. A loopback fixture verified the separate balance and weekly totals with two provider keys. A live upstream balance remains unverified pending provider configuration. No VPN connection was initiated.
 
 ## Build 48 / 1.0.0-rc.27: native panel gap and translucent separator

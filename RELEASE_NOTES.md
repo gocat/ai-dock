@@ -2,6 +2,7 @@
 
 - The round VPN launcher stays visible even when the selected app is closed. Click to open it, or choose a local app if the previous selection is unavailable. Connectivity and its separator still hide when the app stops.
 - Magpie's provider balance or plan allowance is separate from the weekly budget. AI Dock matches local usage with quota cards and leaves ambiguous or failed readings unknown.
+- Hover for Magpie's read or cache time when provided. Readings at least 15 minutes old show “Update due” instead of a stale amount. The time refers to Magpie, not the provider's sampling time.
 - Both budget sources now start on Monday at local midnight. Unpriced Magpie calls no longer produce a misleading full budget or zero total.
 
 ---

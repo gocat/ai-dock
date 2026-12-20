@@ -285,8 +285,33 @@ struct MagpieAllowance {
     let provider: String
     let balance: String?
     let windows: [String]
+    var readAt: Date?
+    var cached = false
+
+    // This is Magpie's read time, not the vendor's sampling time.
+    private static func timestamp(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        return (try? Date(text, strategy: .iso8601))
+            ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+
+    func isStale(at now: Date) -> Bool {
+        // Three missed five-minute refreshes. Never date a cached reading from now.
+        guard let readAt else { return cached }
+        return now.timeIntervalSince(readAt) >= 15 * 60
+    }
+
+    var readTimeText: String {
+        guard let readAt else { return T("Magpie 读取时间未知", "Magpie read time unknown") }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d HH:mm"
+        let time = formatter.string(from: readAt)
+        return cached ? T("Magpie 缓存于 \(time)", "Magpie cache: \(time)")
+                      : T("Magpie 读取于 \(time)", "Magpie read: \(time)")
+    }
 
     var summary: String {
+        if isStale(at: Date()) { return T("余量待更新", "Update due") }
         if let balance { return T("余额 \(balance)", "Balance \(balance)") }
         return windows.first ?? "—"
     }
@@ -334,14 +359,19 @@ struct MagpieAllowance {
             let percent = Int(remaining.rounded())
             return T("\(name) 余 \(percent)%", "\(name) \(percent)% left")
         }
-        let balance = amount?.isEmpty == false ? amount : nil
+        let balance = amount.flatMap { ["", "—", "null"].contains($0.lowercased()) ? nil : $0 }
         guard balance != nil || !windows.isEmpty else { return nil }
-        return MagpieAllowance(provider: provider, balance: balance, windows: windows)
+        let asOf = timestamp(row["asOf"])
+        let readAt = timestamp(row["readAt"]) ?? asOf
+        guard readAt != nil || (row["readAt"] == nil && row["asOf"] == nil) else { return nil }
+        return MagpieAllowance(provider: provider, balance: balance, windows: windows,
+                                readAt: readAt, cached: asOf != nil)
     }
 }
 struct MagpieUsageSnapshot {
     var available = false
     var allowance: MagpieAllowance?
+    var allowanceReadFailed = false
     var todayUnpriced = 0
     var weekUnpriced = 0
     var todayCost: Double?
@@ -414,9 +444,12 @@ enum MagpieUsageStore {
         }
         var snapshot = MagpieUsageSnapshot.decode(today: today, week: week)
         let activity = snapshot.todayCalls > 0 ? today : week
-        if let providers = activity["providers"] as? [[String: Any]], !providers.isEmpty,
-           let quotas = fetch("quotas", baseURL: baseURL) {
-            snapshot.allowance = MagpieAllowance.read(quotas, usage: activity)
+        if let providers = activity["providers"] as? [[String: Any]], !providers.isEmpty {
+            if let quotas = fetch("quotas", baseURL: baseURL) {
+                snapshot.allowance = MagpieAllowance.read(quotas, usage: activity)
+            } else {
+                snapshot.allowanceReadFailed = true
+            }
         }
         return snapshot
     }
@@ -2076,8 +2109,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         detail.lineBreakMode = .byTruncatingTail
         var tip = [T("来源：Magpie 本地用量与额度", "Source: Magpie local usage and quotas")]
         if let allowance {
-            let readings = [allowance.balance].compactMap { $0 } + allowance.windows
-            tip.append("\(allowance.provider) · \(readings.joined(separator: " · "))")
+            tip.append("\(allowance.provider) · \(allowance.readTimeText)")
+            if allowance.isStale(at: Date()) {
+                tip.append(T("余量数据已过期，请刷新。", "Allowance out of date. Refresh to update."))
+            } else {
+                let readings = [allowance.balance].compactMap { $0 } + allowance.windows
+                tip.append(readings.joined(separator: " · "))
+            }
+        } else if magpieUsage.allowanceReadFailed {
+            tip.append(T("Magpie 额度接口暂时不可用，请稍后刷新。", "Magpie quotas unavailable. Try refreshing later."))
         } else if magpieUsage.available {
             tip.append(T("暂无可匹配的上游余量，请检查 Magpie 的供应商余额设置。", "No matching allowance. Check the provider balance settings in Magpie."))
         }
@@ -2889,6 +2929,27 @@ if CommandLine.arguments.contains("--self-test") {
     var stale = relay
     stale["readError"] = "unavailable"
     precondition(MagpieAllowance.read(["data": [stale]], usage: activity) == nil)
+    var cachedWallet = relay
+    cachedWallet["readAt"] = "2020-12-11T10:30:25.123456789+08:00"
+    cachedWallet["asOf"] = "2020-12-11T02:31:00Z"
+    let cached = MagpieAllowance.read(["data": [cachedWallet]], usage: activity)!
+    precondition(cached.cached && cached.readAt != nil && cached.summary == "余量待更新")
+    precondition(!cached.isStale(at: cached.readAt!.addingTimeInterval(899)))
+    precondition(cached.isStale(at: cached.readAt!.addingTimeInterval(900)))
+    cachedWallet.removeValue(forKey: "readAt")
+    let fallbackDate = MagpieAllowance.read(["data": [cachedWallet]], usage: activity)!.readAt!
+    precondition(abs(fallbackDate.timeIntervalSince(cached.readAt!) - 34.877) < 0.01)
+    cachedWallet["asOf"] = "not-a-date"
+    precondition(MagpieAllowance.read(["data": [cachedWallet]], usage: activity) == nil)
+    cachedWallet.removeValue(forKey: "asOf")
+    fixture.magpieUsage.allowance = cached
+    let staleFields = fixture.dashboardView(state: .normal).subviews.compactMap { $0 as? NSTextField }
+    precondition(staleFields.contains { $0.stringValue == "余量待更新" && $0.toolTip?.contains("缓存于") == true })
+    precondition(!staleFields.contains { $0.toolTip?.contains("¥30.84") == true })
+    for invalid in ["—", "null", " "] {
+        cachedWallet["balance"] = invalid
+        precondition(MagpieAllowance.read(["data": [cachedWallet]], usage: activity) == nil)
+    }
     var emptyWallet = relay
     emptyWallet["balance"] = "$0.00"
     emptyWallet["last"] = true
