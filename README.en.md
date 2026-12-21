@@ -6,7 +6,7 @@
 
 AI Dock is a native macOS menu bar utility for Codex weekly quota, cc-switch and Magpie usage, optional spending budgets and connectivity checks. It shows a matching provider balance or plan allowance when available in Magpie. The VPN launcher is always within reach.
 
-**Outer arc for quota. Center dot for connectivity.** The arc follows a valid Magpie monthly allowance, falling back to the Codex weekly quota. An active spending budget takes priority when a usage source is running. The dot shows ChatGPT HTTPS reachability.
+**Outer arc for quota. Center dot for connectivity.** The arc follows a valid Magpie monthly allowance, falling back to the Codex weekly quota. An active spending budget takes priority when a usage source is running. The dot follows the most recent API result or ChatGPT HTTPS reachability.
 
 ## Quick install
 
@@ -47,12 +47,12 @@ Open Settings and use the labeled Language menu on the left: **System**, **简�
 - Shows remaining Codex weekly quota, a progress bar, and the reset countdown.
 - While cc-switch or Magpie is running, shows that source's local aggregate usage. Both cards remain visible when both apps are running. With budgets off, the Codex card stays visible when it provides the only valid quota bar.
 - Choose Off, Day, Week or Month in Settings. The app remembers each amount separately and carries over existing weekly budgets. Off hides the budget card and keeps the provider quota visible.
-- Independently measures HTTPS response times to ChatGPT and Google while the selected proxy app is running. The connectivity row disappears when that app exits.
+- Shows the latest API result and time to first token. While the selected proxy app runs, Google remains an independent HTTPS reference and ChatGPT is the fallback.
 - Keeps a round, icon-only VPN launcher at the bottom right even when the app is closed. Click to open the selected app or choose one if unavailable. It never connects a VPN or changes network settings. Codex, cc-switch and Magpie launchers appear while running. Four entries use two rows.
 - Provides manual refresh, monochrome menu bar mode (white: normal, gray: slow, red: unreachable; hollow: not checked), an optional failure sound, and quit confirmation. Lamp changes cross-fade; entering red flashes once in color mode and never flashes in monochrome mode. Reduce Motion disables these transitions.
-- Keeps a compact, content-sized panel with 8 pt between cards and above the connectivity row. When the proxy is stopped, the connectivity row and launcher separator disappear, leaving compact spacing between the launcher row and usage card. Overview and Settings replace each other in one persistent, top-anchored panel whose height follows its content. Its outer edge stays 5 pt from the menu bar, matching native menu extras. It uses AppKit's `.hudWindow` material and tracks the system light/dark appearance live. Usage cards and launchers share a neutral gray surface; pointer hover adds a grayscale highlight. The appearance-aware 1 pt separator uses white at 14% opacity in dark mode instead of the system separator, which resolves nearly black over the HUD material.
+- Keeps a compact, content-sized panel with 8 pt between cards and above the connectivity row. When the proxy is stopped and no recent API request is available, the connectivity row and launcher separator disappear, leaving compact spacing between the launcher row and usage card. Overview and Settings replace each other in one persistent, top-anchored panel whose height follows its content. Its outer edge stays 5 pt from the menu bar, matching native menu extras. It uses AppKit's `.hudWindow` material and tracks the system light/dark appearance live. Usage cards and launchers share a neutral gray surface; pointer hover adds a grayscale highlight. The appearance-aware 1 pt separator uses white at 14% opacity in dark mode instead of the system separator, which resolves nearly black over the HUD material.
 
-Quota refreshes every 5 minutes; cc-switch usage is re-read on the same cadence, and network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after 2 consecutive ChatGPT failures, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
+Quota refreshes every 5 minutes; cc-switch usage is re-read on the same cadence, and network checks run every 30 seconds. Wake from sleep triggers one extra refresh about 5 seconds later, with duplicate wake notifications merged into a single pass. A slow result changes the status only. Connectivity failures never open a modal alert: the menu-bar lamp and the panel are the only visual signal. Enabling the optional failure sound plays an immediate preview; it then fires at most once per incident after observing 2 distinct consecutive failures from the same primary service, with a 30-minute minimum interval. Three successful checks rearm it. Google never triggers the sound. Reminder state resets when the app restarts.
 
 ## Build and run
 
@@ -82,6 +82,10 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 4. **Rollback**: quit the app and move the backup directory printed by the installer (`/Applications/.ai-dock-backup.*/AI Dock.app`) back to the original location.
 
 ## Network and privacy
+
+Every 30 seconds AI Dock looks for the latest completed API request in the past five minutes from running Magpie or cc-switch instances. It reads up to 32 KiB from the end of Magpie’s local usage.jsonl and queries cc-switch proxy request metadata read-only. It displays time to first token when available. Hover for the timestamp and HTTP status. Repeated observations of one request count once. This check uses zero model tokens.
+
+With the selected proxy running, AI Dock checks Google and only probes ChatGPT when using the official service or lacking recent API activity.
 
 | Target | Endpoint | Successful response |
 | --- | --- | --- |
@@ -116,4 +120,4 @@ Original project code: [MIT](LICENSE), Copyright (c) 2026 gocat. Third-party tra
 
 ## 1.0 candidate
 
-Local candidate `1.0.0-rc.29` (build 50) uses a single top-anchored panel for Settings and Overview. Turning budgets off hides the amount field. Empty input restores the saved value and an explicit zero clears the selected amount. Launch at login is off by default.
+Local candidate `1.0.0-rc.30` (build 51) uses a single top-anchored panel for Settings and Overview. Turning budgets off hides the amount field. Empty input restores the saved value and an explicit zero clears the selected amount. Launch at login is off by default.

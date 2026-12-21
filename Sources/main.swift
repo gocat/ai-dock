@@ -430,7 +430,7 @@ struct MagpieAllowance {
     }
 
     // Both the gateway read time and the optional upstream sample use RFC 3339.
-    private static func timestamp(_ value: Any?) -> Date? {
+    static func timestamp(_ value: Any?) -> Date? {
         guard let text = value as? String else { return nil }
         return (try? Date(text, strategy: .iso8601))
             ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
@@ -680,6 +680,123 @@ enum MagpieUsageStore {
         return result
     }
 }
+// A local observation is a completed request, never a synthetic model call.
+struct APIObservation: Equatable {
+    enum Source: String { case magpie = "Magpie", ccSwitch = "cc-switch" }
+    let source: Source
+    let provider: String
+    let time: Date
+    let status: Int
+    let firstTokenMS: Int?
+
+    var title: String {
+        switch provider.lowercased() {
+        case let id where id.hasPrefix("relay"): return "Relay API"
+        case let id where id.hasPrefix("momenta"): return "Momenta"
+        case "openai": return "OpenAI"
+        case "deepseek": return "DeepSeek"
+        default: return "API"
+        }
+    }
+    var succeeded: Bool { (200..<300).contains(status) }
+    func state(threshold: Int) -> ProbeState {
+        guard succeeded else { return .failed }
+        return (firstTokenMS ?? 0) > threshold ? .slow : .normal
+    }
+    var value: String {
+        switch status {
+        case 200..<300:
+            guard let ms = firstTokenMS, ms > 0 else { return L("正常") }
+            return ms >= 1000 ? String(format: "%.1f s", Double(ms) / 1000) : "\(ms) ms"
+        case 0: return L("未连通")
+        case 401: return T("认证失败", "Auth error")
+        case 402: return T("余额不足", "Payment")
+        case 403: return T("无权限", "Denied")
+        case 408, 504: return T("超时", "Timeout")
+        case 429: return T("限流", "Limited")
+        default: return "HTTP \(status)"
+        }
+    }
+    var detail: String {
+        let timestamp = time.formatted(date: .omitted, time: .standard)
+        let result = status == 0 ? value : "HTTP \(status)"
+        var parts = [source.rawValue, title, T("最近请求 \(timestamp)", "Last request \(timestamp)"), result]
+        if succeeded, let ms = firstTokenMS, ms > 0 {
+            parts.append(T("首个 token 耗时 \(ms) ms", "Time to first token \(ms) ms"))
+        } else if !succeeded && value != result { parts.append(value) }
+        return parts.joined(separator: " · ")
+    }
+    func isRecent(at now: Date) -> Bool {
+        (0..<300).contains(now.timeIntervalSince(time))
+    }
+
+    // Decode only usage metadata. The final line may still be in flight.
+    private struct MagpieRow: Decodable {
+        let provider: String
+        let t: String
+        let status: Int
+        let ms: Int?
+        let ttft_ms: Int?
+        let host: String?
+        let canceled: Bool?
+    }
+    static func magpie(from url: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/magpie/usage.jsonl"), now: Date = Date()) -> APIObservation? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        let limit = 32 * 1024
+        guard let end = try? file.seekToEnd() else { return nil }
+        let offset = end > limit ? end - UInt64(limit) : 0
+        guard (try? file.seek(toOffset: offset)) != nil,
+              let data = try? file.read(upToCount: limit) else { return nil }
+        let decoder = JSONDecoder()
+        let lines = data.split(separator: 10, omittingEmptySubsequences: false).dropLast()
+        var latest: APIObservation?
+        for line in lines.dropFirst(offset == 0 ? 0 : 1).reversed() {
+            guard let row = try? decoder.decode(MagpieRow.self, from: line),
+                  row.canceled != true, row.status != 499, !row.provider.isEmpty,
+                  let start = MagpieAllowance.timestamp(row.t) else { continue }
+            let completed = start.addingTimeInterval(Double(row.ms ?? 0) / 1000)
+            guard completed <= now, completed > (latest?.time ?? .distantPast) else { continue }
+            let host = row.host?.lowercased().split(separator: ":").first
+            let official = host == "chatgpt.com" || host?.hasSuffix(".chatgpt.com") == true
+            let provider = official ? "chatgpt" : row.provider
+            let sample = APIObservation(source: .magpie, provider: provider, time: completed,
+                                        status: row.status, firstTokenMS: row.ttft_ms)
+            if sample.isRecent(at: now) { latest = sample }
+        }
+        return latest
+    }
+    static func ccSwitch(from url: URL = CCSwitchUsageStore.defaultDatabaseURL, now: Date = Date()) -> APIObservation? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        let sql = """
+        SELECT provider_id, created_at, status_code, first_token_ms
+        FROM proxy_request_logs
+        WHERE data_source = 'proxy' AND created_at BETWEEN ?1 AND ?2 AND status_code != 499
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970 - 300)
+        sqlite3_bind_double(stmt, 2, now.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_ROW, let id = sqlite3_column_text(stmt, 0) else { return nil }
+        let time = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+        let sample = APIObservation(source: .ccSwitch, provider: String(cString: id), time: time,
+                                    status: Int(sqlite3_column_int(stmt, 2)), firstTokenMS: Int(sqlite3_column_int(stmt, 3)))
+        return sample.isRecent(at: now) ? sample : nil
+    }
+    static func latest(magpie: Bool, ccSwitch: Bool) -> APIObservation? {
+        let now = Date()
+        let samples = [magpie ? Self.magpie(now: now) : nil, ccSwitch ? Self.ccSwitch(now: now) : nil]
+        guard let newest = samples.compactMap({ $0 }).max(by: { $0.time < $1.time }),
+              newest.provider.lowercased() != "chatgpt" else { return nil }
+        return newest
+    }
+}
+
 // No auth, cookies, local proxy config or session data are used for this probe.
 // URLSession follows the system networking configuration; no proxy settings are changed.
 enum ProbeTarget: CaseIterable {
@@ -1639,6 +1756,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var magpieProcessSource: DispatchSourceProcess?
     private var magpieProcessID: pid_t?
     var googleLatency: Int?, googleChecked = false, googleBusy = false
+    var apiObservation: APIObservation?
+    private var primaryGeneration = 0
+    private var googleGeneration = 0
+    private var primaryState: ProbeState {
+        if let apiObservation { return apiObservation.state(threshold: threshold) }
+        return proxyRunning ? ProbeState.state(checked: checked, latency: latency, threshold: threshold) : .unknown
+    }
+    private var showConnectivity: Bool { apiObservation != nil || proxyRunning }
     var recentFailures: [Bool] = []; var reminder = FailureReminder(); var launcherError: String?
     private var displayedLamp: LampStyle?
     private var lampAnimationGeneration = 0
@@ -1736,7 +1861,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         popover.contentViewController = controller
         popover.contentSize = popoverContainer.frame.size
         refreshMenu(); refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkPrimary(); self?.checkGoogle() }
         // Let the system coalesce the periodic wake-ups instead of pinning them.
         timer?.tolerance = 3
         Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
@@ -1788,9 +1913,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func updateStatusItem(state: ProbeState) {
         guard let itemView = statusItemView else { return }
         let quotaText = menuQuotaText
-        let probeText = !proxyRunning ? L("代理应用未运行，未检测连通性")
-            : checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败")
-            : L("ChatGPT HTTPS 探测尚未完成")
+        let probeText: String
+        if let apiObservation {
+            probeText = apiObservation.detail
+        } else if proxyRunning {
+            probeText = probeLabel("ChatGPT", checked: checked, latency: latency, threshold: threshold)
+        } else {
+            probeText = T("等待 API 请求", "Waiting for API activity")
+        }
         let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         let previousLamp = displayedLamp
         displayedLamp = targetLamp
@@ -1812,7 +1942,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let googleText = probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)
         let description = proxyRunning
-            ? "\(quotaText); \(probeText); \(googleText). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
+            ? "\(quotaText); \(probeText); \(googleText)"
             : "\(quotaText); \(probeText)"
         itemView.toolTip = description
         itemView.setAccessibilityLabel(description)
@@ -1857,7 +1987,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshFinished = Date()
         refreshHadFailure = (usageCards.contains(.codex) && weeklyRemaining == nil)
             || (showsBudget && sharedBudgetRemaining == nil)
-            || (proxyRunning && (latency == nil || googleLatency == nil))
+            || primaryState == .failed || (proxyRunning && googleLatency == nil)
             || (showCCSwitchUsage && !usage.available)
             || (showMagpieUsage && (!magpieUsage.available || magpieUsage.allowanceReadFailed))
         let completion = refreshFinished
@@ -1905,9 +2035,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         popoverContainer.window?.displayIfNeeded()
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
-        let state = proxyRunning
-            ? ProbeState.state(checked: checked, latency: latency, threshold: threshold)
-            : ProbeState.unknown
+        let state = primaryState
         updateStatusItem(state: state)
         finishPendingManualRefresh()
         refreshGlyph.update(manualRefresh ? .running : refreshFinished != nil ? (refreshHadFailure ? .failure : .success) : .idle)
@@ -1931,7 +2059,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let dashboard = dashboardView(state: state)
         let launchers = launcherView()
         let launcherHeight = launchers.frame.height
-        let showConnectivity = proxyRunning
         let dashboardBottom = launcherHeight + (showConnectivity ? 4 : 12)
         let rootSize = NSSize(width: 320, height: dashboard.frame.height + dashboardBottom)
         let root = NSView(frame: NSRect(origin: .zero, size: rootSize))
@@ -2025,7 +2152,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         sender.stringValue = period.amount > 0 ? UsageCurrency.displayNumber(fromUSD: period.amount) : ""
         if period == .month && previous == 0 && period.amount > 0 { checkMagpieUsage() }
-        updateStatusItem(state: ProbeState.state(checked: checked, latency: latency, threshold: threshold))
+        updateStatusItem(state: primaryState)
     }
     @objc func toggleLogin(_ sender: NSSwitch) {
         do {
@@ -2149,7 +2276,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let month = providerMonth
         let showBudget = showsBudget
         let gap: CGFloat = 8
-        let showNetwork = proxyRunning
+        let showNetwork = showConnectivity
         let bottom: CGFloat = showNetwork ? 38 : 8
         let budgetHeight: CGFloat = 52
         func cardHeight(_ kind: UsageCardKind) -> CGFloat {
@@ -2210,23 +2337,36 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if showNetwork {
-            view.addSubview(PanelSeparatorView(frame: NSRect(x: 154, y: 15, width: 1, height: 14)))
-            let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
-            for (index, target) in targets.enumerated() {
-                let x = CGFloat(15 + index * 156)
-                let current = ProbeState.state(checked: target.1, latency: target.2, threshold: threshold)
+            func reading(_ name: String, value: String, status: ProbeState, detail: String, x: CGFloat, width: CGFloat) {
                 let swatch = NSView(frame: NSRect(x: x, y: 19, width: 7, height: 7))
                 swatch.wantsLayer = true
                 swatch.layer?.cornerRadius = 3.5
-                swatch.layer?.backgroundColor = target.3 || current == .unknown ? NSColor.secondaryLabelColor.cgColor : current.color.cgColor
+                swatch.layer?.backgroundColor = status == .unknown ? NSColor.secondaryLabelColor.cgColor : status.color.cgColor
                 view.addSubview(swatch)
-                _ = label(target.0, x + 11, 12, 60, 12, .labelColor, .medium)
-                let value = target.3 ? L("检测中…") : !target.1 ? L("等待检测") : target.2.map { "\($0) ms" } ?? L("未连通")
-                let result = label(value, x + 71, 12, 58, 11, .secondaryLabelColor)
+                let resultWidth = max(55, ceil((value as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width) + 5)
+                let title = label(name, x + 11, 12, width - 11 - resultWidth, 11, .labelColor, .medium)
+                let result = label(value, x + width - resultWidth, 12, resultWidth, 11, .secondaryLabelColor)
                 result.alignment = .right
-                let status = target.3 ? value : probeLabel(target.0, checked: target.1, latency: target.2, threshold: threshold)
-                result.setAccessibilityLabel(status)
-                result.toolTip = status + "\n" + L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。")
+                title.toolTip = detail
+                result.toolTip = detail
+                result.setAccessibilityLabel(detail)
+            }
+            func https(_ name: String, checked: Bool, latency: Int?, busy: Bool, x: CGFloat) {
+                let status = busy ? ProbeState.unknown : ProbeState.state(checked: checked, latency: latency, threshold: threshold)
+                let value = busy ? L("检测中…") : !checked ? L("等待检测") : latency.map { "\($0) ms" } ?? L("未连通")
+                let detail = probeLabel(name, checked: checked && !busy, latency: latency, threshold: threshold)
+                reading(name, value: value, status: status, detail: detail + "\n" + L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。"), x: x, width: 129)
+            }
+            let withGoogle = proxyRunning
+            if let apiObservation {
+                reading(apiObservation.title, value: apiObservation.value, status: state,
+                        detail: apiObservation.detail, x: 15, width: withGoogle ? 129 : 278)
+            } else {
+                https("ChatGPT", checked: checked, latency: latency, busy: probeBusy, x: 15)
+            }
+            if withGoogle {
+                view.addSubview(PanelSeparatorView(frame: NSRect(x: 154, y: 15, width: 1, height: 14)))
+                https("Google", checked: googleChecked, latency: googleLatency, busy: googleBusy, x: 171)
             }
         }
 
@@ -2498,18 +2638,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             trackMagpie(application)
             checkMagpieUsage()
         }
-        if ProxyAppChoice.matches(application) {
-            if application.isTerminated {
-                latency = nil
-                googleLatency = nil
-                checked = false
-                googleChecked = false
-                recentFailures = []
-            } else {
-                checkProxy()
-                checkGoogle()
-            }
+        let proxyChanged = ProxyAppChoice.matches(application)
+        if proxyChanged || CCSwitchApp.matches(application) || MagpieApp.matches(application) {
+            checkPrimary(reselect: true)
         }
+        if proxyChanged { checkGoogle() }
         refreshMenu(forcePanel: true)
     }
     private func installSettingsClickMonitor() {
@@ -2575,6 +2708,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, !self.showCCSwitchUsage else { return }
                 self.usage = CCSwitchUsageSnapshot()
                 self.usageBusy = false
+                self.checkPrimary(reselect: true)
                 self.refreshMenu(forcePanel: true)
             }
         }
@@ -2595,6 +2729,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, !self.showMagpieUsage else { return }
                 self.magpieUsage = MagpieUsageSnapshot()
                 self.magpieUsageBusy = false
+                self.checkPrimary(reselect: true)
                 self.refreshMenu(forcePanel: true)
             }
         }
@@ -2612,14 +2747,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard wakeCoalescer.allows() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeGraceSeconds) { [weak self] in
             guard let self = self, !self.manualRefresh else { return }
-            self.checkQuota(); self.checkProxy(); self.checkGoogle(); self.checkUsage(); self.checkMagpieUsage()
+            self.checkQuota(); self.checkPrimary(); self.checkGoogle(); self.checkUsage(); self.checkMagpieUsage()
         }
     }
     @objc func refresh() {
         guard !manualRefresh else { return }
         refreshFinished = nil
         manualRefresh = true
-        checkQuota(); checkProxy(); checkGoogle(); checkUsage(); checkMagpieUsage()
+        checkQuota(); checkPrimary(); checkGoogle(); checkUsage(); checkMagpieUsage()
         refreshMenu()
     }
     func checkQuota() { guard !quotaBusy else{return};quotaBusy=true
@@ -2664,38 +2799,57 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
     }
-    func checkProxy() {
-        guard proxyRunning else {
-            checked = false; latency = nil; probeBusy = false
-            refreshMenu()
-            return
-        }
-        guard !probeBusy else{return};probeBusy=true
-        DispatchQueue.global(qos:.utility).async { let value=probe();DispatchQueue.main.async {
-            self.latency=value;self.checked=true;self.probeBusy=false
-            self.recentFailures.append(value == nil);self.recentFailures=Array(self.recentFailures.suffix(10))
-            self.refreshMenu()
-            // Connectivity failures are reported by the menu-bar lamp and the panel
-            // only. There is no modal alert; the optional sound stays opt-in and is
-            // confirmed by a second failed probe, so a flapping link cannot beep
-            // on every transient miss.
-            if self.reminder.record(reachable: value != nil) {
-                if AppPreferences.store.bool(forKey:"sound") { NSSound.beep() }
+    func checkPrimary(reselect: Bool = false) {
+        guard !probeBusy || reselect else { return }
+        primaryGeneration += 1
+        let generation = primaryGeneration
+        let magpie = showMagpieUsage
+        let ccSwitch = showCCSwitchUsage
+        let useHTTPS = proxyRunning
+        probeBusy = true
+        DispatchQueue.global(qos: .utility).async {
+            let sample = APIObservation.latest(magpie: magpie, ccSwitch: ccSwitch)
+            let httpsLatency = sample == nil && useHTTPS ? probe(.chatGPT) : nil
+            DispatchQueue.main.async {
+                guard generation == self.primaryGeneration else { return }
+                self.probeBusy = false
+                self.applyPrimary(sample, httpsChecked: useHTTPS && sample == nil, httpsLatency: httpsLatency)
+                self.refreshMenu()
             }
-            self.refreshMenu()
-        } }
+        }
+    }
+    func applyPrimary(_ sample: APIObservation?, httpsChecked: Bool, httpsLatency: Int?) {
+        let previous = apiObservation
+        apiObservation = sample
+        checked = httpsChecked
+        latency = httpsLatency
+        if previous?.source != sample?.source || previous?.provider != sample?.provider || (sample == nil && !httpsChecked) {
+            recentFailures.removeAll()
+            reminder = FailureReminder(lastAlert: reminder.lastAlert)
+        }
+        // Polling the same request twice must never count as two failures.
+        guard sample != previous || httpsChecked else { return }
+        let reachable = sample?.succeeded ?? (httpsLatency != nil)
+        recentFailures.append(!reachable)
+        recentFailures = Array(recentFailures.suffix(10))
+        if reminder.record(reachable: reachable), AppPreferences.store.bool(forKey: "sound") {
+            NSSound.beep()
+        }
     }
     func checkGoogle() {
         guard proxyRunning else {
+            googleGeneration += 1
             googleChecked = false; googleLatency = nil; googleBusy = false
             refreshMenu()
             return
         }
         guard !googleBusy else { return }
         googleBusy = true
+        let generation = googleGeneration
         DispatchQueue.global(qos: .utility).async {
             let value = probe(.google)
             DispatchQueue.main.async {
+                guard generation == self.googleGeneration else { return }
                 self.googleLatency = value
                 self.googleChecked = true
                 self.googleBusy = false
@@ -2728,6 +2882,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard ProxyAppChoice.valid(url) else { throw CocoaError(.fileReadUnsupportedScheme) }
                 let data=try url.bookmarkData(options:[],includingResourceValuesForKeys:nil,relativeTo:nil)
                 AppPreferences.store.set(data,forKey:ProxyAppChoice.key)
+                checkPrimary(reselect: true)
+                checkGoogle()
                 return url
             } catch { showLauncherError(T("无法使用这个应用，请重新选择。", "Cannot use this app. Please choose another.")) }
         }
@@ -2993,6 +3149,35 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(probeLabel("Google", checked: true, latency: nil, threshold: 3000).contains("未连通"))
     precondition(probeLabel("Google", checked: false, latency: nil, threshold: 3000).contains("检测中"))
     print("PASS: independent target response validation and compact per-target status labels")
+    let apiTime = Date(timeIntervalSince1970: 1_800_000_000)
+    let apiFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let history = """
+    {"t":"\(apiTime.addingTimeInterval(-25).ISO8601Format())","provider":"relay","status":200,"ms":21000,"ttft_ms":240}
+    {"t":"\(apiTime.ISO8601Format())","provider":"relay","status":499}
+    {"partial":
+    """
+    try! Data(history.utf8).write(to: apiFile)
+    let good = APIObservation.magpie(from: apiFile, now: apiTime)!
+    precondition(APIObservation.magpie(from: apiFile, now: apiTime.addingTimeInterval(300)) == nil)
+    try? FileManager.default.removeItem(at: apiFile)
+    precondition(good.title == "Relay API" && good.value == "240 ms" && !good.isRecent(at: apiTime.addingTimeInterval(296)))
+    precondition(good.state(threshold: 200) == .slow && good.state(threshold: 3000) == .normal)
+    fixture.applyPrimary(good, httpsChecked: false, httpsLatency: nil)
+    let apiPanel = fixture.dashboardView(state: .normal)
+    let apiFields = apiPanel.subviews.compactMap { $0 as? NSTextField }
+    precondition(apiFields.contains { $0.stringValue == "Relay API" })
+    precondition(apiFields.contains { $0.stringValue == "Google" } && !apiFields.contains { $0.stringValue == "ChatGPT" })
+    let limited = APIObservation(source: .magpie, provider: "relay", time: apiTime, status: 429, firstTokenMS: nil)
+    fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
+    fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
+    precondition(limited.value == "限流" && fixture.reminder.failures == 1)
+    fixture.proxyRunningOverride = false
+    let standalone = fixture.dashboardView(state: .failed).subviews.compactMap { $0 as? NSTextField }
+    precondition(standalone.contains { $0.stringValue == "限流" } && !standalone.contains { $0.stringValue == "Google" })
+    fixture.proxyRunningOverride = true
+    fixture.applyPrimary(nil, httpsChecked: true, httpsLatency: 120)
+    precondition(fixture.apiObservation == nil && fixture.reminder.failures == 0 && fixture.latency == 120)
+    print("PASS: local API status, first-token time, incomplete tails, expiry, deduplication and ChatGPT fallback")
     let w:[String:Any] = ["usedPercent":19.0,"windowDurationMins":10080,"resetsAt":1794882500.0]
     precondition(Quota.lines(["rateLimits":["primary":w]])[0].contains("81%"))
     precondition(Quota.lines([:]) == ["当前账户未提供额度数据"])
@@ -3080,6 +3265,20 @@ if CommandLine.arguments.contains("--self-test") {
         precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(handle)
     }
+    let apiDB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var apiDBHandle: OpaquePointer?
+    precondition(sqlite3_open(apiDB.path, &apiDBHandle) == SQLITE_OK)
+    let apiSQL = """
+    CREATE TABLE proxy_request_logs (provider_id TEXT, created_at INTEGER, status_code INTEGER, first_token_ms INTEGER, data_source TEXT);
+    INSERT INTO proxy_request_logs VALUES ('test',\(usageToday - 10),402,NULL,'proxy');
+    INSERT INTO proxy_request_logs VALUES ('test',\(usageToday - 1),200,100,'import');
+    """
+    precondition(sqlite3_exec(apiDBHandle, apiSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(apiDBHandle)
+    precondition(APIObservation.ccSwitch(from: apiDB, now: usageNow)?.value == "余额不足")
+    precondition(APIObservation.ccSwitch(from: apiDB, now: usageNow.addingTimeInterval(300)) == nil)
+    try? FileManager.default.removeItem(at: apiDB)
+    precondition(APIObservation.ccSwitch(from: usageDB, now: usageNow) == nil)
     let usage = CCSwitchUsageStore.read(now: usageNow, databasePath: usageDB, calendar: usageCalendar)
     precondition(usage.available)
     precondition(abs((usage.todayCost ?? -1) - 5.15) < 0.0001)
@@ -3566,7 +3765,9 @@ if CommandLine.arguments.contains("--self-test") {
     } else {
         print("Magpie usage unavailable: \(magpie.note ?? "unknown")")
     }
-    for target in ProbeTarget.allCases {
+    let activity = APIObservation.latest(magpie: MagpieApp.isRunning(), ccSwitch: CCSwitchApp.isRunning())
+    if let activity { print(activity.detail) }
+    for target in ProbeTarget.allCases where target != .chatGPT || activity == nil {
         print(probe(target).map { "\(target.name) HTTPS latency: \($0) ms" } ?? "\(target.name) HTTPS probe unavailable")
     }
 } else {

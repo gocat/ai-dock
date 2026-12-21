@@ -1,4 +1,12 @@
-# Local candidate — build 50 / 1.0.0-rc.29
+# Local candidate — build 51 / 1.0.0-rc.30
+
+- The center dot and main connectivity reading follow recent API requests from Magpie and cc-switch. Hover for the time and HTTP result. Timing reflects the first token when available.
+- The app checks local activity every 30 seconds. After five minutes of inactivity ChatGPT resumes as the primary HTTPS check while the selected proxy runs. Google stays independent.
+- A repeated observation of one failure counts once toward the optional sound alert.
+
+---
+
+# Build 50 / 1.0.0-rc.29
 
 - The Magpie card separates the provider balance, monthly quota bar and today's usage. Hover over the bar for the provider reset time.
 - Choose Off, Day, Week or Month in Settings. Each period remembers its own amount. Existing weekly budgets carry over. Off restores the actual quota on the menu bar, preferring a valid Magpie monthly window over Codex weekly quota.

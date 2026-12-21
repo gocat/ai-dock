@@ -2,6 +2,10 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 51 / 1.0.0-rc.30
+
+The 17 local self-test groups include recent API selection, first-token timing, partial and canceled records, stale data, imported cc-switch history, repeated observations and fallback. A live Magpie check selected a recent request and skipped the ChatGPT probe. AppKit fixtures covered successful API activity, HTTP 429 and 503, proxy stopped and the ChatGPT fallback. The cc-switch path used a local SQLite fixture. No live provider failure was induced.
+
 ## Build 50 / 1.0.0-rc.29
 
 The 16 local self-test groups cover budget-period selection, legacy weekly amounts, day/week/month totals, missing prices, date ranges, monthly quota validity, and separate provider and budget bars. AppKit renders with synthetic data covered Chinese and English, light and dark appearances, one and multiple sources, and the amount row in both states. The local Magpie feed accepted a month-to-date range and supplied a matching statistics-only monthly window. Calendar rollover during actual sleep and multi-display placement still need hardware validation.
