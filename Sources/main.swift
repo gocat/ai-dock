@@ -101,6 +101,68 @@ func fetchQuota(path: String = "/Applications/ChatGPT.app/Contents/Resources/cod
     return QuotaSnapshot(lines: [L("额度读取超时，请检查 Codex 登录和网络")])
 }
 
+enum BudgetPeriod: String, CaseIterable {
+    case off, day, week, month
+
+    static var selected: BudgetPeriod {
+        let prefs = AppPreferences.store
+        if let name = prefs.string(forKey: "budgetPeriod"), let period = BudgetPeriod(rawValue: name) {
+            return period
+        }
+        // Earlier versions only saved a weekly amount.
+        return prefs.double(forKey: "deepseekWeeklyBudget") > 0 ? .week : .off
+    }
+    var amountKey: String? {
+        switch self {
+        case .off: return nil
+        case .day: return "dailyBudget"
+        case .week: return "deepseekWeeklyBudget"
+        case .month: return "monthlyBudget"
+        }
+    }
+    var amount: Double {
+        guard let amountKey else { return 0 }
+        return AppPreferences.store.double(forKey: amountKey)
+    }
+    var title: String {
+        switch self {
+        case .off: return T("关闭", "Off")
+        case .day: return T("日", "Day")
+        case .week: return T("周", "Week")
+        case .month: return T("月", "Month")
+        }
+    }
+    var label: String {
+        switch self {
+        case .off: return T("来源额度", "Provider quota")
+        case .day: return T("共享日预算", "Daily budget")
+        case .week: return T("共享周预算", "Weekly budget")
+        case .month: return T("共享月预算", "Monthly budget")
+        }
+    }
+    var resetText: String {
+        switch self {
+        case .off: return ""
+        case .day: return T("每天 00:00 重置", "Resets daily at 00:00")
+        case .week: return T("每周一 00:00 重置", "Resets Monday at 00:00")
+        case .month: return T("每月 1 日 00:00 重置", "Resets on the first of each month at 00:00")
+        }
+    }
+    func spend(today: Double?, week: Double?, month: Double?) -> Double? {
+        switch self {
+        case .off: return nil
+        case .day: return today
+        case .week: return week
+        case .month: return month
+        }
+    }
+    static func monthStart(_ now: Date, calendar: Calendar) -> Date {
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        return gregorian.dateInterval(of: .month, for: now)!.start
+    }
+}
+
 // cc-switch keeps its local usage history in a read-only SQLite database. AI Dock
 // only reads usage aggregates and app types; provider credentials live in a
 // different column and are never selected, logged or copied.
@@ -110,6 +172,7 @@ struct CCSwitchUsageSnapshot {
     var todayInput = 0
     var todayOutput = 0
     var todayRequests = 0
+    var monthSpend: Double?
     var weekCost: Double?
     var weekInput = 0
     var weekOutput = 0
@@ -122,8 +185,7 @@ struct CCSwitchUsageSnapshot {
     var note: String?
     var totalTokensToday: Int { todayInput + todayOutput }
     var totalTokensWeek: Int { weekInput + weekOutput }
-    // A missing SUM means either no rows or every row was unpriced. Requests
-    // disambiguate: no requests is zero spend; requests with no cost is unpriced.
+    // The query suppresses partial sums. Only an empty period implies zero spend.
     var todaySpend: Double? { todayRequests == 0 ? 0 : todayCost }
     var weekSpend: Double? { weekRequests == 0 ? 0 : weekCost }
     var isStale: Bool {
@@ -149,10 +211,6 @@ struct CCSwitchUsageSnapshot {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = Double(normalized), value.isFinite, value >= 0 else { return nil }
         return value
-    }
-    func budgetRemaining(_ budget: Double) -> Double? {
-        guard budget > 0, let cost = weekSpend, cost.isFinite else { return nil }
-        return max(0, min(1, (budget - cost) / budget))
     }
 }
 enum UsageCurrency {
@@ -226,20 +284,23 @@ enum CCSwitchUsageStore {
             return snapshot
         }
         let sql = """
-        SELECT SUM(CASE WHEN l.created_at >= ?1 THEN l.total_cost_usd END),
+        SELECT CASE WHEN COUNT(CASE WHEN l.created_at >= ?1 AND l.total_cost_usd IS NULL THEN 1 END) = 0
+                    THEN SUM(CASE WHEN l.created_at >= ?1 THEN l.total_cost_usd END) END,
                SUM(CASE WHEN l.created_at >= ?1 THEN l.input_tokens END),
                SUM(CASE WHEN l.created_at >= ?1 THEN l.output_tokens END),
                SUM(CASE WHEN l.created_at >= ?1 THEN 1 ELSE 0 END),
                SUM(CASE WHEN l.created_at >= ?1 AND l.status_code = 402 THEN 1 ELSE 0 END),
                MAX(l.created_at),
-               SUM(l.total_cost_usd),
+               CASE WHEN COUNT(l.total_cost_usd) = COUNT(*) THEN SUM(l.total_cost_usd) END,
                SUM(l.input_tokens),
                SUM(l.output_tokens),
                COUNT(*),
                SUM(CASE WHEN l.app_type = 'codex' THEN 1 ELSE 0 END),
-               COUNT(DISTINCT l.provider_id)
+               COUNT(DISTINCT l.provider_id),
+               (SELECT CASE WHEN COUNT(total_cost_usd) = COUNT(*) THEN COALESCE(SUM(total_cost_usd), 0) END
+                  FROM proxy_request_logs WHERE created_at BETWEEN ?3 AND ?4)
         FROM proxy_request_logs l
-        WHERE l.created_at >= ?2
+        WHERE l.created_at BETWEEN ?2 AND ?4
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt = stmt else {
@@ -249,6 +310,8 @@ enum CCSwitchUsageStore {
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, Int64(calendar.startOfDay(for: now).timeIntervalSince1970))
         sqlite3_bind_int64(stmt, 2, Int64((snapshot.weekStart ?? now).timeIntervalSince1970))
+        sqlite3_bind_int64(stmt, 3, Int64(BudgetPeriod.monthStart(now, calendar: calendar).timeIntervalSince1970))
+        sqlite3_bind_int64(stmt, 4, Int64(now.timeIntervalSince1970))
         guard sqlite3_step(stmt) == SQLITE_ROW else {
             snapshot.note = L("cc-switch 用量查询失败")
             return snapshot
@@ -267,6 +330,7 @@ enum CCSwitchUsageStore {
         snapshot.weekRequests = Int(sqlite3_column_int64(stmt, 9))
         snapshot.coversCodex = sqlite3_column_int64(stmt, 10) > 0
         snapshot.providerCount = Int(sqlite3_column_int64(stmt, 11))
+        snapshot.monthSpend = doubleColumn(stmt, 12)
         snapshot.available = true
         return snapshot
     }
@@ -281,17 +345,207 @@ enum CCSwitchUsageStore {
         return sqlite3_step(stmt) == SQLITE_ROW
     }
 }
-// Magpie exposes read-only local aggregates. No credentials, request bodies or
-// account identifiers are selected; only numeric totals and the Codex app marker
-// are decoded.
+struct MagpieAllowance {
+    let provider: String
+    let balance: String?
+    let windows: [String]
+    var readAt: Date?
+    var cached = false
+    var upstream: Upstream?
+    var monthly: MonthlyQuota?
+
+    // Magpie marks statistics-only groups as aside. Only the configured
+    // monthly group represents this balance, not every auxiliary window.
+    struct MonthlyQuota {
+        let remaining: Double
+        let resetsAt: Date
+
+        init?(_ spans: [[String: Any]]) {
+            let matches = spans.filter { $0["name"] as? String == "relaymonth" }
+            guard matches.count == 1, let span = matches.first,
+                  span["group"] as? Bool == true, span["aside"] as? Bool == true,
+                  span["notReadSince"] == nil, span["unlimited"] as? Bool != true,
+                  span["text"] as? Bool != true,
+                  let percent = span["remaining"] as? NSNumber,
+                  CFGetTypeID(percent) != CFBooleanGetTypeID(), (0...100).contains(percent.doubleValue),
+                  let reset = MagpieAllowance.timestamp(span["resetsAt"]) else { return nil }
+            remaining = percent.doubleValue / 100
+            resetsAt = reset
+        }
+    }
+
+    func currentMonth(at now: Date) -> MonthlyQuota? {
+        guard let monthly, let readAt, readAt.timeIntervalSince(now) <= 60,
+              !isStale(at: now), monthly.resetsAt > now else { return nil }
+        return monthly
+    }
+
+    // Magpie joins labelled Balance Field expressions into a single string.
+    // Scope is optional: a wallet need not provide member allocations.
+    struct Upstream {
+        let amount: String
+        let unit: String
+        let scope: String
+        let sampledAt: Date
+        let stale: Bool
+
+        init?(_ text: String) {
+            var fields = [String: String]()
+            for part in text.components(separatedBy: " · ") {
+                let pair = part.split(separator: " ", maxSplits: 1)
+                guard pair.count == 2 else { return nil }
+                let label = String(pair[0])
+                guard ["Remaining", "Unit", "Scope", "Status", "Updated"].contains(label),
+                      fields[label] == nil else { return nil }
+                fields[label] = String(pair[1])
+            }
+            // Sub2API uses -1 for unlimited, not a negative wallet balance.
+            // Magpie renders a missing configured field as an em dash.
+            let scopeValue = fields["Scope"] ?? "unknown"
+            guard let raw = fields["Remaining"], let value = Double(raw), value.isFinite, value >= 0,
+                  let unit = fields["Unit"], ["CNY", "USD", "credits", "tokens"].contains(unit),
+                  ["shared_pool", "individual", "unknown", "—"].contains(scopeValue),
+                  let status = fields["Status"], ["ok", "stale"].contains(status),
+                  let date = MagpieAllowance.timestamp(fields["Updated"]) else { return nil }
+            self.unit = unit
+            scope = scopeValue == "—" ? "unknown" : scopeValue
+            stale = status == "stale"
+            sampledAt = date
+            switch unit {
+            case "CNY": amount = "¥" + raw
+            case "USD": amount = "$" + raw
+            default:
+                let count = raw.hasSuffix(".00") ? String(raw.dropLast(3)) : raw
+                amount = "\(count) \(unit)"
+            }
+        }
+
+        var scopeText: String {
+            switch scope {
+            case "shared_pool": return T("共享池", "Shared pool")
+            case "individual": return T("个人额度", "Individual allowance")
+            default: return T("归属未确认", "Scope unconfirmed")
+            }
+        }
+    }
+
+    // Both the gateway read time and the optional upstream sample use RFC 3339.
+    static func timestamp(_ value: Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        return (try? Date(text, strategy: .iso8601))
+            ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+
+    func isStale(at now: Date) -> Bool {
+        // Three missed five-minute refreshes. Never date a cached reading from now.
+        if let upstream {
+            let age = now.timeIntervalSince(upstream.sampledAt)
+            if upstream.stale || age >= 15 * 60 || age < -60 { return true }
+        }
+        guard let readAt else { return cached }
+        return now.timeIntervalSince(readAt) >= 15 * 60
+    }
+
+    var readTimeText: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d HH:mm"
+        var text = T("Magpie 读取时间未知", "Magpie read time unknown")
+        if let readAt {
+            let time = formatter.string(from: readAt)
+            text = cached ? T("Magpie 缓存于 \(time)", "Magpie cache: \(time)")
+                          : T("Magpie 读取于 \(time)", "Magpie read: \(time)")
+        }
+        if let upstream {
+            let sample = formatter.string(from: upstream.sampledAt)
+            text += "\n" + upstream.scopeText + " · " + T("上游采样于 \(sample)", "Upstream sample: \(sample)")
+        }
+        return text
+    }
+
+    var summary: String {
+        if isStale(at: Date()) { return T("余量待更新", "Update due") }
+        if let upstream {
+            if upstream.scope == "shared_pool" { return T("共享 \(upstream.amount)", "Pool \(upstream.amount)") }
+            if upstream.unit == "credits" || upstream.unit == "tokens" { return upstream.amount }
+        }
+        if let balance { return T("余额 \(balance)", "Balance \(balance)") }
+        return windows.first ?? "—"
+    }
+
+    static func read(_ payload: [String: Any], usage: [String: Any]) -> MagpieAllowance? {
+        guard let rows = payload["data"] as? [[String: Any]],
+              let providers = usage["providers"] as? [[String: Any]] else { return nil }
+        let active = Set(providers.compactMap { row -> String? in
+            guard (row["calls"] as? Int ?? 0) > 0 else { return nil }
+            return row["id"] as? String
+        })
+        // Match Magpie's opaque provider/key references in memory only. The
+        // gateway-wide "last" flag alone can refer to another app's account.
+        var pins: [String: Set<String>] = [:]
+        for key in usage["providerKeys"] as? [[String: Any]] ?? [] {
+            guard let id = key["provider"] as? String, active.contains(id),
+                  let keyID = key["providerKeyId"] as? String, !keyID.isEmpty,
+                  (key["calls"] as? Int ?? 0) > 0 else { continue }
+            pins[id, default: []].insert("\(id)/\(keyID)")
+        }
+        let matches = rows.filter { row in
+            guard let id = row["provider"] as? String, active.contains(id),
+                  (row["from"] as? String ?? "").isEmpty else { return false }
+            if let references = pins[id], let pin = row["pin"] as? String, !pin.isEmpty,
+               !references.contains(pin) { return false }
+            return row["kind"] as? String == "balance" || row["kind"] as? String == "plan"
+        }
+        let latest = matches.filter { $0["last"] as? Bool == true }
+        let candidates = latest.isEmpty && active.count == 1 ? matches : latest
+        guard candidates.count == 1, let row = candidates.first,
+              let provider = row["provider"] as? String,
+              (row["error"] as? String ?? "").isEmpty,
+              (row["readError"] as? String ?? "").isEmpty,
+              row["readDeferred"] as? Bool != true else { return nil }
+        let amount = (row["balance"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let spans = row["windows"] as? [[String: Any]] ?? []
+        let monthly = MonthlyQuota(spans)
+        let windows = spans.compactMap { span -> String? in
+            guard span["notReadSince"] == nil, span["aside"] as? Bool != true,
+                  span["text"] as? Bool != true, span["unlimited"] as? Bool != true,
+                  let name = span["name"] as? String else { return nil }
+            if let balance = span["balance"] as? Double, balance.isFinite {
+                let unit = span["unit"] as? String ?? ""
+                return "\(name) \(balance.formatted()) \(unit)".trimmingCharacters(in: .whitespaces)
+            }
+            guard let remaining = span["remaining"] as? Double, (0...100).contains(remaining) else { return nil }
+            let percent = Int(remaining.rounded())
+            return T("\(name) 余 \(percent)%", "\(name) \(percent)% left")
+        }
+        var balance = amount.flatMap { ["", "—", "null"].contains($0.lowercased()) ? nil : $0 }
+        var upstream: Upstream?
+        if let amount, amount.hasPrefix("Remaining "),
+           (amount.contains(" · Unit ") || amount.contains(" · Updated ")) {
+            guard let sample = Upstream(amount) else { return nil }
+            balance = sample.amount
+            upstream = sample
+        }
+        guard balance != nil || !windows.isEmpty || monthly != nil else { return nil }
+        let asOf = timestamp(row["asOf"])
+        let readAt = timestamp(row["readAt"]) ?? asOf
+        guard readAt != nil || (row["readAt"] == nil && row["asOf"] == nil) else { return nil }
+        return MagpieAllowance(provider: provider, balance: balance, windows: windows,
+                                readAt: readAt, cached: asOf != nil, upstream: upstream, monthly: monthly)
+    }
+}
 struct MagpieUsageSnapshot {
     var available = false
+    var allowance: MagpieAllowance?
+    var allowanceReadFailed = false
+    var todayUnpriced = 0
+    var weekUnpriced = 0
     var todayCost: Double?
     var todayInput = 0
     var todayOutput = 0
     var todayCacheRead = 0
     var todayCalls = 0
     var todayErrors = 0
+    var monthSpend: Double?
     var weekCost: Double?
     var weekInput = 0
     var weekOutput = 0
@@ -302,10 +556,12 @@ struct MagpieUsageSnapshot {
     var note: String?
     var totalTokensToday: Int { todayInput + todayOutput }
     var totalTokensWeek: Int { weekInput + weekOutput }
-    var todaySpend: Double? { todayCalls == 0 ? 0 : todayCost }
-    var weekSpend: Double? { weekCalls == 0 ? 0 : weekCost }
+    var todaySpend: Double? { todayUnpriced > 0 ? nil : (todayCalls == 0 ? 0 : todayCost) }
+    var weekSpend: Double? { weekUnpriced > 0 ? nil : (weekCalls == 0 ? 0 : weekCost) }
     static func decode(today: [String: Any], week: [String: Any]) -> MagpieUsageSnapshot {
         var snapshot = MagpieUsageSnapshot()
+        snapshot.todayUnpriced = today["unpriced"] as? Int ?? 0
+        snapshot.weekUnpriced = week["unpriced"] as? Int ?? 0
         let todayTotals = MagpieUsageStore.totals(today)
         let weekTotals = MagpieUsageStore.totals(week)
         snapshot.todayCost = todayTotals.cost
@@ -335,14 +591,48 @@ struct MagpieUsageSnapshot {
 }
 enum MagpieUsageStore {
     static let defaultBaseURL = URL(string: "http://127.0.0.1:3425")!
-    static func read(baseURL: URL = defaultBaseURL) -> MagpieUsageSnapshot {
-        guard let today = fetch(period: "today", baseURL: baseURL),
-              let week = fetch(period: "7d", baseURL: baseURL) else {
+    static func weekPeriod(_ now: Date, calendar: Calendar = .current) -> String {
+        period(from: CCSwitchUsageStore.weekStart(now, calendar: calendar), to: now, calendar: calendar)
+    }
+    static func period(from start: Date, to now: Date, calendar: Calendar) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "\(formatter.string(from: start))..\(formatter.string(from: now))"
+    }
+    static func monthSpend(_ payload: [String: Any], expectedPeriod: String) -> Double? {
+        guard payload["period"] as? String == expectedPeriod,
+              let calls = payload["calls"] as? Int, calls >= 0,
+              (payload["unpriced"] as? Int ?? 0) == 0 else { return nil }
+        return calls == 0 ? 0 : number(payload["cost"])
+    }
+    static func read(baseURL: URL = defaultBaseURL, includeMonth: Bool = false) -> MagpieUsageSnapshot {
+        let now = Date()
+        let period = weekPeriod(now)
+        guard let today = fetch("usage", period: "today", baseURL: baseURL),
+              let week = fetch("usage", period: period, baseURL: baseURL),
+              week["period"] as? String == period else {
             var unavailable = MagpieUsageSnapshot()
-            unavailable.note = L("Magpie 本地用量不可用")
+            unavailable.note = T("Magpie 本地用量不可用", "Magpie local usage unavailable")
             return unavailable
         }
-        return MagpieUsageSnapshot.decode(today: today, week: week)
+        var snapshot = MagpieUsageSnapshot.decode(today: today, week: week)
+        let activity = snapshot.todayCalls > 0 ? today : week
+        if let providers = activity["providers"] as? [[String: Any]], !providers.isEmpty {
+            if let quotas = fetch("quotas", baseURL: baseURL) {
+                snapshot.allowance = MagpieAllowance.read(quotas, usage: activity)
+            } else {
+                snapshot.allowanceReadFailed = true
+            }
+        }
+        if includeMonth {
+            let start = BudgetPeriod.monthStart(now, calendar: .current)
+            let range = self.period(from: start, to: now, calendar: .current)
+            let monthly = range == period ? week : fetch("usage", period: range, baseURL: baseURL)
+            snapshot.monthSpend = monthly.flatMap { monthSpend($0, expectedPeriod: range) }
+        }
+        return snapshot
     }
     static func totals(_ payload: [String: Any]) -> (cost: Double?, input: Int, output: Int, cacheRead: Int, calls: Int, errors: Int) {
         (number(payload["cost"]),
@@ -357,10 +647,10 @@ enum MagpieUsageStore {
         if let value = value as? Double, value.isFinite { return value }
         return nil
     }
-    private static func fetch(period: String, baseURL: URL) -> [String: Any]? {
-        guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/magpie/usage"),
+    private static func fetch(_ endpoint: String, period: String? = nil, baseURL: URL) -> [String: Any]? {
+        guard var components = URLComponents(url: baseURL.appendingPathComponent("v1/magpie/\(endpoint)"),
                                              resolvingAgainstBaseURL: false) else { return nil }
-        components.queryItems = [URLQueryItem(name: "period", value: period)]
+        if let period { components.queryItems = [URLQueryItem(name: "period", value: period)] }
         guard let url = components.url else { return nil }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 3
@@ -390,6 +680,121 @@ enum MagpieUsageStore {
         return result
     }
 }
+// A local observation is a completed request, never a synthetic model call.
+struct APIObservation: Equatable {
+    enum Source: String { case magpie = "Magpie", ccSwitch = "cc-switch" }
+    let source: Source
+    let provider: String
+    let time: Date
+    let status: Int
+    let firstTokenMS: Int?
+
+    var title: String {
+        switch provider.lowercased() {
+        case let id where id.hasPrefix("relay"): return "Relay API"
+        case let id where id.hasPrefix("momenta"): return "Momenta"
+        case "openai": return "OpenAI"
+        case "deepseek": return "DeepSeek"
+        default: return "API"
+        }
+    }
+    var succeeded: Bool { (200..<300).contains(status) }
+    var state: ProbeState { succeeded ? .normal : .failed }
+    var value: String {
+        if succeeded { return L("正常") }
+        switch status {
+        case 0: return L("未连通")
+        case 401: return T("认证失败", "Auth error")
+        case 402: return T("余额不足", "Payment")
+        case 403: return T("无权限", "Denied")
+        case 408, 504: return T("超时", "Timeout")
+        case 429: return T("限流", "Limited")
+        default: return "HTTP \(status)"
+        }
+    }
+    var detail: String {
+        let timestamp = time.formatted(date: .omitted, time: .standard)
+        let result = status == 0 ? value : "HTTP \(status)"
+        var parts = [source.rawValue, title, T("最近请求 \(timestamp)", "Last request \(timestamp)"), result]
+        if succeeded, let ms = firstTokenMS, ms > 0 {
+            let duration = ms >= 1000
+                ? String(format: "%.1f", Double(ms) / 1000) + T(" 秒", " s")
+                : "\(ms) ms"
+            parts.append(T("首个 token 等待 \(duration)", "Time to first token \(duration)"))
+        } else if !succeeded && value != result { parts.append(value) }
+        return parts.joined(separator: " · ")
+    }
+    func isRecent(at now: Date) -> Bool {
+        (0..<300).contains(now.timeIntervalSince(time))
+    }
+
+    // Decode only usage metadata. The final line may still be in flight.
+    private struct MagpieRow: Decodable {
+        let provider: String
+        let t: String
+        let status: Int
+        let ms: Int?
+        let ttft_ms: Int?
+        let host: String?
+        let canceled: Bool?
+    }
+    static func magpie(from url: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/magpie/usage.jsonl"), now: Date = Date()) -> APIObservation? {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        let limit = 32 * 1024
+        guard let end = try? file.seekToEnd() else { return nil }
+        let offset = end > limit ? end - UInt64(limit) : 0
+        guard (try? file.seek(toOffset: offset)) != nil,
+              let data = try? file.read(upToCount: limit) else { return nil }
+        let decoder = JSONDecoder()
+        let lines = data.split(separator: 10, omittingEmptySubsequences: false).dropLast()
+        var latest: APIObservation?
+        for line in lines.dropFirst(offset == 0 ? 0 : 1).reversed() {
+            guard let row = try? decoder.decode(MagpieRow.self, from: line),
+                  row.canceled != true, row.status != 499, !row.provider.isEmpty,
+                  let start = MagpieAllowance.timestamp(row.t) else { continue }
+            let completed = start.addingTimeInterval(Double(row.ms ?? 0) / 1000)
+            guard completed <= now, completed > (latest?.time ?? .distantPast) else { continue }
+            let host = row.host?.lowercased().split(separator: ":").first
+            let official = host == "chatgpt.com" || host?.hasSuffix(".chatgpt.com") == true
+            let provider = official ? "chatgpt" : row.provider
+            let sample = APIObservation(source: .magpie, provider: provider, time: completed,
+                                        status: row.status, firstTokenMS: row.ttft_ms)
+            if sample.isRecent(at: now) { latest = sample }
+        }
+        return latest
+    }
+    static func ccSwitch(from url: URL = CCSwitchUsageStore.defaultDatabaseURL, now: Date = Date()) -> APIObservation? {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return nil }
+        let sql = """
+        SELECT provider_id, created_at, status_code, first_token_ms
+        FROM proxy_request_logs
+        WHERE data_source = 'proxy' AND created_at BETWEEN ?1 AND ?2 AND status_code != 499
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        sqlite3_bind_double(stmt, 1, now.timeIntervalSince1970 - 300)
+        sqlite3_bind_double(stmt, 2, now.timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_ROW, let id = sqlite3_column_text(stmt, 0) else { return nil }
+        let time = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+        let sample = APIObservation(source: .ccSwitch, provider: String(cString: id), time: time,
+                                    status: Int(sqlite3_column_int(stmt, 2)), firstTokenMS: Int(sqlite3_column_int(stmt, 3)))
+        return sample.isRecent(at: now) ? sample : nil
+    }
+    static func latest(magpie: Bool, ccSwitch: Bool) -> APIObservation? {
+        let now = Date()
+        let samples = [magpie ? Self.magpie(now: now) : nil, ccSwitch ? Self.ccSwitch(now: now) : nil]
+        guard let newest = samples.compactMap({ $0 }).max(by: { $0.time < $1.time }),
+              newest.provider.lowercased() != "chatgpt" else { return nil }
+        return newest
+    }
+}
+
 // No auth, cookies, local proxy config or session data are used for this probe.
 // URLSession follows the system networking configuration; no proxy settings are changed.
 enum ProbeTarget: CaseIterable {
@@ -693,6 +1098,22 @@ final class UsageCardView: NSView {
     }
 }
 final class UsageTrackBackgroundView: NSView {
+    convenience init(y: CGFloat, remaining: Double, description: String) {
+        self.init(frame: NSRect(x: 18, y: y, width: 272, height: 6))
+        toolTip = description
+        setAccessibilityElement(true)
+        setAccessibilityRole(.progressIndicator)
+        setAccessibilityLabel(description)
+        setAccessibilityValue(remaining)
+        setAccessibilityMinValue(0)
+        setAccessibilityMaxValue(1)
+        let fill = NSView(frame: NSRect(x: 0, y: 0, width: bounds.width * remaining, height: bounds.height))
+        fill.wantsLayer = true
+        fill.layer?.cornerRadius = bounds.height / 2
+        fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
+        addSubview(fill)
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
@@ -757,14 +1178,20 @@ final class HoverButton: NSButton {
         let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         usageCardFillColor(for: effectiveAppearance).setFill()
         path.fill()
-        if isHovering {
-            NSColor.labelColor.withAlphaComponent(0.16).setFill()
+        if isHovering || isHighlighted {
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.23 : 0.12).setFill()
             path.fill()
         }
         usageCardBorderColor(for: effectiveAppearance).setStroke()
         path.lineWidth = 1
         path.stroke()
-        cell?.drawInterior(withFrame: bounds, in: self)
+        var content = bounds
+        if let image, let font, !title.isEmpty {
+            let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
+            let width = min(bounds.width, ceil(textWidth + image.size.width + 26))
+            content = bounds.insetBy(dx: (bounds.width - width) / 2, dy: 0)
+        }
+        cell?.drawInterior(withFrame: content, in: self)
     }
 }
 final class StatusItemView: NSView {
@@ -1034,6 +1461,10 @@ final class RefreshGlyphButton: NSButton {
     var animationLayerForValidation: CALayer { glyph }
     var drawingScale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
     override func viewDidChangeBackingProperties() { super.viewDidChangeBackingProperties(); update(phase) }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        update(phase)
+    }
     override init(frame:NSRect) {
         super.init(frame:frame)
         title="";isBordered=false;wantsLayer=true
@@ -1162,7 +1593,7 @@ final class RefreshGlyphButton: NSButton {
 }
 struct ProxyAppChoice {
     static let key = "proxyApplicationBookmark"
-    static func resolve(defaults: UserDefaults = .standard) -> URL? {
+    static func resolve(defaults: UserDefaults = AppPreferences.store) -> URL? {
         if let data = defaults.data(forKey:key) {
             var stale = false
             guard let url = try? URL(resolvingBookmarkData:data, options:[.withoutUI, .withoutMounting], relativeTo:nil, bookmarkDataIsStale:&stale), valid(url) else { return nil }
@@ -1323,6 +1754,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var magpieProcessSource: DispatchSourceProcess?
     private var magpieProcessID: pid_t?
     var googleLatency: Int?, googleChecked = false, googleBusy = false
+    var apiObservation: APIObservation?
+    private var primaryGeneration = 0
+    private var googleGeneration = 0
+    private var primaryState: ProbeState {
+        if let apiObservation { return apiObservation.state }
+        return proxyRunning ? ProbeState.state(checked: checked, latency: latency, threshold: threshold) : .unknown
+    }
+    private var showConnectivity: Bool { apiObservation != nil || proxyRunning }
     var recentFailures: [Bool] = []; var reminder = FailureReminder(); var launcherError: String?
     private var displayedLamp: LampStyle?
     private var lampAnimationGeneration = 0
@@ -1334,49 +1773,64 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var proxyRunning: Bool { proxyRunningOverride ?? ProxyAppChoice.isRunning() }
     var showCCSwitchUsage: Bool { ccSwitchUsageVisibilityOverride ?? CCSwitchApp.isRunning() }
     var showMagpieUsage: Bool { magpieUsageVisibilityOverride ?? MagpieApp.isRunning() }
-    var deepseekWeeklyBudget: Double { AppPreferences.store.double(forKey: "deepseekWeeklyBudget") }
     var codexCoveredByUsageSource: Bool {
         (showCCSwitchUsage && usage.coversCodex) || (showMagpieUsage && magpieUsage.coversCodex)
     }
     var usageCards: [UsageCardKind] {
         var cards: [UsageCardKind] = []
-        if !codexCoveredByUsageSource { cards.append(.codex) }
+        // Usage coverage alone cannot replace an actual quota when budgeting is off.
+        if !codexCoveredByUsageSource || (BudgetPeriod.selected.amount == 0 && providerMonth == nil && weeklyRemaining != nil) {
+            cards.append(.codex)
+        }
         if showCCSwitchUsage { cards.append(.ccSwitch) }
         if showMagpieUsage { cards.append(.magpie) }
-        return cards
+        return cards.isEmpty ? [.codex] : cards
     }
-    var combinedWeeklySpend: Double? {
+    var combinedSpend: Double? {
+        let period = BudgetPeriod.selected
         var spends: [Double] = []
         if showCCSwitchUsage {
-            guard let spend = usage.weekSpend, spend.isFinite else { return nil }
+            guard usage.available, let spend = period.spend(today: usage.todaySpend, week: usage.weekSpend, month: usage.monthSpend),
+                  spend.isFinite else { return nil }
             spends.append(spend)
         }
         if showMagpieUsage {
-            guard let spend = magpieUsage.weekSpend, spend.isFinite else { return nil }
+            guard magpieUsage.available,
+                  let spend = period.spend(today: magpieUsage.todaySpend, week: magpieUsage.weekSpend, month: magpieUsage.monthSpend),
+                  spend.isFinite else { return nil }
             spends.append(spend)
         }
         guard !spends.isEmpty else { return nil }
         return spends.reduce(0, +)
     }
     var sharedBudgetRemaining: Double? {
-        guard deepseekWeeklyBudget > 0, let spend = combinedWeeklySpend else { return nil }
-        return max(0, min(1, (deepseekWeeklyBudget - spend) / deepseekWeeklyBudget))
+        let amount = BudgetPeriod.selected.amount
+        guard amount > 0, let spend = combinedSpend else { return nil }
+        return max(0, min(1, (amount - spend) / amount))
     }
-    var menuQuotaSource: String {
-        sharedBudgetRemaining == nil ? "codex" : "budget"
+    private var providerMonth: MagpieAllowance.MonthlyQuota? {
+        showMagpieUsage ? magpieUsage.allowance?.currentMonth(at: Date()) : nil
+    }
+    var showsBudget: Bool {
+        BudgetPeriod.selected.amount > 0 && (showMagpieUsage || showCCSwitchUsage)
     }
     var menuRemaining: Double? {
-        menuQuotaSource == "budget" ? sharedBudgetRemaining : weeklyRemaining
+        showsBudget ? sharedBudgetRemaining : providerMonth?.remaining ?? weeklyRemaining
     }
     var menuQuotaText: String {
-        if menuQuotaSource == "budget" {
+        if showsBudget {
+            let period = BudgetPeriod.selected
             if let remaining = sharedBudgetRemaining {
-                let spent = CCSwitchUsageSnapshot.costText(combinedWeeklySpend)
-                let budget = CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)
-                return T("共享周预算剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
-                         "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
+                let spent = CCSwitchUsageSnapshot.costText(combinedSpend)
+                let budget = CCSwitchUsageSnapshot.costText(period.amount)
+                return T("\(period.label)剩余 \(Int((remaining * 100).rounded()))%（\(spent) / \(budget)）",
+                         "\(period.label) remaining: \(Int((remaining * 100).rounded()))% (\(spent) / \(budget))")
             }
-            return L("共享周预算用量不可用")
+            return T("\(period.label)用量不可用", "\(period.label) usage unavailable")
+        }
+        if let month = providerMonth {
+            let percent = Int((month.remaining * 100).rounded())
+            return T("Magpie 本月额度剩余 \(percent)%", "Magpie monthly quota remaining: \(percent)%")
         }
         return weeklyRemaining.map { T("Codex 周额度剩余 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 周额度未知")
     }
@@ -1405,7 +1859,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         popover.contentViewController = controller
         popover.contentSize = popoverContainer.frame.size
         refreshMenu(); refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkProxy(); self?.checkGoogle() }
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.checkPrimary(); self?.checkGoogle() }
         // Let the system coalesce the periodic wake-ups instead of pinning them.
         timer?.tolerance = 3
         Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
@@ -1413,6 +1867,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.tolerance = 15
         // Timers do not fire while asleep, so results are stale right after wake.
         // Refresh once per wake burst; nothing here blocks the sleep notification.
+        NotificationCenter.default.addObserver(self, selector: #selector(dayChanged(_:)), name: .NSCalendarDayChanged, object: nil)
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.addObserver(self, selector: #selector(handleWake), name: NSWorkspace.didWakeNotification, object: nil)
         workspaceCenter.addObserver(self, selector: #selector(usageApplicationChanged(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
@@ -1455,10 +1910,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func item(_ title: String, _ action: Selector? = nil) -> NSMenuItem { let i = NSMenuItem(title:title,action:action,keyEquivalent:"");i.target=self;return i }
     func updateStatusItem(state: ProbeState) {
         guard let itemView = statusItemView else { return }
-        let weeklyText = menuQuotaText
-        let probeText = !proxyRunning ? L("代理应用未运行，未检测连通性")
-            : checked ? latency.map { "ChatGPT HTTPS: \($0) ms\($0 > threshold ? L("（偏慢）") : L("（正常）"))" } ?? L("ChatGPT HTTPS 探测失败")
-            : L("ChatGPT HTTPS 探测尚未完成")
+        let quotaText = menuQuotaText
+        let probeText: String
+        if let apiObservation {
+            probeText = apiObservation.detail
+        } else if proxyRunning {
+            probeText = probeLabel("ChatGPT", checked: checked, latency: latency, threshold: threshold)
+        } else {
+            probeText = T("等待 API 请求", "Waiting for API activity")
+        }
         let targetLamp = LampStyle.resolve(state: state, monochrome: monochrome, persistentFailure: persistentProbeFailure(recentFailures))
         let previousLamp = displayedLamp
         displayedLamp = targetLamp
@@ -1480,8 +1940,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let googleText = probeLabel("Google", checked: googleChecked, latency: googleLatency, threshold: threshold)
         let description = proxyRunning
-            ? "\(weeklyText); \(probeText); \(googleText). " + T("HTTPS 请求耗时，不代表 Codex 会话或 VPN 连接状态。", "HTTPS latency does not establish Codex session health or a VPN connection.")
-            : "\(weeklyText); \(probeText)"
+            ? "\(quotaText); \(probeText); \(googleText)"
+            : "\(quotaText); \(probeText)"
         itemView.toolTip = description
         itemView.setAccessibilityLabel(description)
         itemView.setAccessibilityHelp(description)
@@ -1499,7 +1959,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, self.lampAnimationGeneration == generation, let itemView = self.statusItemView else { return }
                 if frame == totalFrames {
                     self.lampAnimationRunning = false
-                    itemView.iconImage = statusIcon(remaining: remaining, state: state, monochrome: isMonochrome,
+                    itemView.iconImage = statusIcon(remaining: self.menuRemaining, state: state, monochrome: isMonochrome,
                                                     persistentFailure: persistentFailure)
                     return
                 }
@@ -1523,10 +1983,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard manualRefresh, !quotaBusy, !probeBusy, !googleBusy, !usageBusy, !magpieUsageBusy else { return }
         manualRefresh = false
         refreshFinished = Date()
-        refreshHadFailure = weeklyRemaining == nil
-            || (proxyRunning && (latency == nil || googleLatency == nil))
+        refreshHadFailure = (usageCards.contains(.codex) && weeklyRemaining == nil)
+            || (showsBudget && sharedBudgetRemaining == nil)
+            || primaryState == .failed || (proxyRunning && googleLatency == nil)
             || (showCCSwitchUsage && !usage.available)
-            || (showMagpieUsage && !magpieUsage.available)
+            || (showMagpieUsage && (!magpieUsage.available || magpieUsage.allowanceReadFailed))
         let completion = refreshFinished
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self = self, !self.manualRefresh, self.refreshFinished == completion else { return }
@@ -1572,9 +2033,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         popoverContainer.window?.displayIfNeeded()
     }
     func refreshMenu(forceSettings: Bool = false, forcePanel: Bool = false) {
-        let state = proxyRunning
-            ? ProbeState.state(checked: checked, latency: latency, threshold: threshold)
-            : ProbeState.unknown
+        let state = primaryState
         updateStatusItem(state: state)
         finishPendingManualRefresh()
         refreshGlyph.update(manualRefresh ? .running : refreshFinished != nil ? (refreshHadFailure ? .failure : .success) : .idle)
@@ -1587,7 +2046,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }) { return }
             panelBuildCount += 1
             let view = settingsView()
-            installPopoverContent(view, size: NSSize(width: 320, height: 250))
+            installPopoverContent(view, size: view.frame.size)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.settingsOpen else { return }
                 self.popoverContainer.window?.makeFirstResponder(nil)
@@ -1597,30 +2056,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelBuildCount += 1
         let dashboard = dashboardView(state: state)
         let launchers = launcherView()
-        let hasLaunchers = !launchers.subviews.isEmpty
         let launcherHeight = launchers.frame.height
-        let launcherTop = launcherHeight + 4
-        let dashboardBottom = !hasLaunchers ? 0
-            : proxyRunning ? launcherTop
-            : launcherTop + 8
+        let dashboardBottom = launcherHeight + (showConnectivity ? 4 : 12)
         let rootSize = NSSize(width: 320, height: dashboard.frame.height + dashboardBottom)
         let root = NSView(frame: NSRect(origin: .zero, size: rootSize))
         root.identifier = NSUserInterfaceItemIdentifier("overview-root")
         dashboard.identifier = NSUserInterfaceItemIdentifier("dashboard")
         dashboard.setFrameOrigin(NSPoint(x: 6, y: dashboardBottom))
         root.addSubview(dashboard)
-        if hasLaunchers {
-            if proxyRunning {
-                let line = PanelSeparatorView(
-                    frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1)
-                )
-                line.identifier = NSUserInterfaceItemIdentifier("launcher-separator")
-                root.addSubview(line)
-            }
-            launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
-            launchers.identifier = NSUserInterfaceItemIdentifier("launchers")
-            root.addSubview(launchers)
+        if showConnectivity {
+            let line = PanelSeparatorView(
+                frame: NSRect(x: 12, y: launcherHeight + 6, width: 296, height: 1)
+            )
+            line.identifier = NSUserInterfaceItemIdentifier("launcher-separator")
+            root.addSubview(line)
         }
+        launchers.setFrameOrigin(NSPoint(x: 6, y: 4))
+        launchers.identifier = NSUserInterfaceItemIdentifier("launchers")
+        root.addSubview(launchers)
         installPopoverContent(root, size: rootSize)
     }
     @objc func togglePanel() {
@@ -1673,29 +2126,31 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AppPreferences.store.set(values[sender.indexOfSelectedItem], forKey: "language")
         refreshMenu(forceSettings:true)
     }
-    @objc func setWeeklyBudget(_ sender: NSTextField) {
+    @objc func setBudgetPeriod(_ sender: NSSegmentedControl) {
+        let options = BudgetPeriod.allCases
+        guard options.indices.contains(sender.selectedSegment) else { return }
+        popoverContainer.window?.makeFirstResponder(nil)
+        let period = options[sender.selectedSegment]
+        AppPreferences.store.set(period.rawValue, forKey: "budgetPeriod")
+        if period == .month && period.amount > 0 { checkMagpieUsage() }
+        refreshMenu(forceSettings: true)
+    }
+    @objc func setBudget(_ sender: NSTextField) {
+        let period = BudgetPeriod.selected
+        guard let key = period.amountKey, sender.identifier?.rawValue == key else { return }
         let text = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            sender.stringValue = deepseekWeeklyBudget > 0
-                ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
-                : ""
-            updateStatusItem(state: ProbeState.state(checked: checked, latency: latency, threshold: threshold))
-            return
-        }
-        guard let displayValue = CCSwitchUsageSnapshot.parseBudget(text) else {
-            sender.stringValue = deepseekWeeklyBudget > 0
-                ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
-                : ""
+        let previous = period.amount
+        if let value = CCSwitchUsageSnapshot.parseBudget(text) {
+            // Avoid rounding a saved USD amount when the CNY field simply loses focus.
+            if text != UsageCurrency.displayNumber(fromUSD: previous) || value == 0 {
+                AppPreferences.store.set(UsageCurrency.usdAmount(fromDisplay: value), forKey: key)
+            }
+        } else if !text.isEmpty {
             NSSound.beep()
-            return
         }
-        let usdValue = UsageCurrency.usdAmount(fromDisplay: displayValue)
-        AppPreferences.store.set(usdValue, forKey: "deepseekWeeklyBudget")
-        if usdValue > 0 {
-            sender.stringValue = UsageCurrency.displayNumber(fromUSD: usdValue)
-        }
-        else { sender.stringValue = "" }
-        updateStatusItem(state: ProbeState.state(checked: checked, latency: latency, threshold: threshold))
+        sender.stringValue = period.amount > 0 ? UsageCurrency.displayNumber(fromUSD: period.amount) : ""
+        if period == .month && previous == 0 && period.amount > 0 { checkMagpieUsage() }
+        updateStatusItem(state: primaryState)
     }
     @objc func toggleLogin(_ sender: NSSwitch) {
         do {
@@ -1706,7 +2161,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu(forceSettings:true)
     }
     func settingsView() -> NSView {
-        let view = NSView(frame:NSRect(x:0,y:0,width:320,height:250))
+        let period = BudgetPeriod.selected
+        let extra: CGFloat = period == .off ? 0 : 32
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 324 + extra))
         view.identifier=NSUserInterfaceItemIdentifier("settings")
         func text(_ title:String,_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ size:CGFloat = 12)->NSTextField {
             let label=NSTextField(labelWithString:title)
@@ -1714,66 +2171,98 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             label.frame=NSRect(x:x,y:y,width:width,height:18)
             view.addSubview(label);return label
         }
-        let title=text(L("设置"),48,215,190,14)
+        let title = text(L("设置"), 48, 288 + extra, 190, 14)
         title.font = .systemFont(ofSize:14,weight:.semibold)
-        let back = RefreshGlyphButton(frame:NSRect(x:12,y:208,width:32,height:32))
+        let back = RefreshGlyphButton(frame:NSRect(x:12,y:view.bounds.height-42,width:32,height:32))
         back.fixedSymbol="chevron.left";back.target=self;back.action = #selector(closeSettings)
         back.toolTip=L("返回首页");back.setAccessibilityLabel(L("返回首页"));view.addSubview(back)
-        _ = text(L("语言"),16,190,136,11)
-        let language = NSPopUpButton(frame:NSRect(x:16,y:167,width:136,height:22),pullsDown:false)
+        for y: CGFloat in [127, 203 + extra] {
+            view.addSubview(PanelSeparatorView(frame: NSRect(x: 18, y: y, width: 284, height: 1)))
+        }
+        func row(_ title: String, center: CGFloat) {
+            _ = text(title, 16, center - 10, 126)
+        }
+        func controlFrame(center: CGFloat, height: CGFloat = 22) -> NSRect {
+            NSRect(x: 150, y: center - height / 2, width: 152, height: height)
+        }
+        row(L("语言"), center: 257 + extra)
+        let language = NSPopUpButton(frame:controlFrame(center: 257 + extra),pullsDown:false)
         language.controlSize = .small
         language.addItems(withTitles:[L("跟随系统"), "简体中文", "English"])
         language.selectItem(at:["system", "zh-Hans", "en"].firstIndex(of:AppPreferences.store.string(forKey:"language") ?? "system") ?? 0)
         language.target=self;language.action = #selector(setLanguage(_:))
         language.setAccessibilityLabel(L("语言"));language.toolTip=L("语言")
         view.addSubview(language)
+
+        let appName = ProxyAppChoice.resolve().map { ProxyAppChoice.name($0) } ?? T("选择应用…", "Choose app…")
+        let proxy = NSButton(title: appName, target: self, action: #selector(chooseProxy))
+        proxy.bezelStyle = .rounded;proxy.controlSize = .small;proxy.font = .systemFont(ofSize:11)
+        proxy.frame=controlFrame(center: 225 + extra)
+        proxy.cell?.lineBreakMode = .byTruncatingTail
+        proxy.toolTip=T("选择要打开的代理应用（不控制连接）", "Choose a proxy app to open; does not control connections")
+        proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
+        row(T("代理应用", "Proxy app"), center: 225 + extra)
+
+        let periodTitle = T("预算周期", "Budget period")
+        row(periodTitle, center: 181 + extra)
+        let periods = NSSegmentedControl(labels: BudgetPeriod.allCases.map(\.title), trackingMode: .selectOne,
+                                         target: self, action: #selector(setBudgetPeriod(_:)))
+        periods.controlSize = .small
+        periods.font = .systemFont(ofSize: 11)
+        periods.frame = controlFrame(center: 181 + extra, height: 20)
+        periods.selectedSegment = BudgetPeriod.allCases.firstIndex(of: period)!
+        periods.setAccessibilityLabel(periodTitle)
+        periods.toolTip = T("关闭预算时显示来源提供的额度", "Off shows the provider quota")
+        view.addSubview(periods)
+        if let key = period.amountKey {
+            let title = period.label + T(" (¥)", " ($)")
+            row(title, center: 181)
+            let budget = NSTextField(frame: controlFrame(center: 181))
+            budget.identifier = NSUserInterfaceItemIdentifier(key)
+            budget.controlSize = .small
+            budget.alignment = .right
+            budget.focusRingType = .none
+            budget.placeholderString = T("未设置", "Not set")
+            budget.stringValue = period.amount > 0 ? UsageCurrency.displayNumber(fromUSD: period.amount) : ""
+            budget.target = self
+            budget.action = #selector(setBudget(_:))
+            budget.cell?.sendsActionOnEndEditing = true
+            budget.toolTip = T("所有活跃来源合计花费 · ", "Combined spend across active sources · ") + period.resetText
+            budget.setAccessibilityLabel(title)
+            budgetField = budget
+            view.addSubview(budget)
+        }
+
+        row(L("HTTPS 偏慢阈值"), center: 149)
+        let choices = NSSegmentedControl(labels: [L("1 秒"), L("2 秒"), L("3 秒"), L("5 秒")], trackingMode: .selectOne,
+                                         target: self, action: #selector(setThresholdChoice(_:)))
+        choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
+        choices.frame=controlFrame(center: 149, height: 20)
+        choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
+        choices.setAccessibilityLabel(L("HTTPS 偏慢阈值"))
+        choices.toolTip = L("仅用于 ChatGPT 和 Google 的 HTTPS 检测")
+        view.addSubview(choices)
+
         func toggleRow(_ title:String,_ centerY:CGFloat,_ state:NSControl.StateValue,_ action:Selector) {
-            let label=text(title,16,centerY-9,224)
+            let label=text(title,16,centerY-10,224)
             label.toolTip=title
             let toggle=NSSwitch();toggle.controlSize = .small;toggle.sizeToFit()
-            toggle.setFrameOrigin(NSPoint(x:304-toggle.frame.width,y:centerY-toggle.frame.height/2))
+            toggle.setFrameOrigin(NSPoint(x:307-toggle.frame.width,y:centerY-toggle.frame.height/2))
             toggle.target=self;toggle.action=action;toggle.state=state
             toggle.setAccessibilityLabel(title);view.addSubview(toggle)
         }
         let loginStatus = SMAppService.mainApp.status
-        toggleRow(T("开机启动", "Launch at login"),142,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
-        toggleRow(L("单色菜单栏图标"),117,monochrome ? .on : .off,#selector(toggleMonochrome))
-        toggleRow(T("故障提示音", "Failure alert sound"),92,AppPreferences.store.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
-        _ = text(L("超过多久算偏慢"),16,57,108)
-        let choices=NSSegmentedControl(labels:[L("1 秒"),L("2 秒"),L("3 秒"),L("5 秒")],trackingMode:.selectOne,target:self,action:#selector(setThresholdChoice(_:)))
-        choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
-        choices.frame=NSRect(x:128,y:57,width:176,height:20)
-        choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
-        choices.setAccessibilityLabel(L("延迟超过所选时间时显示偏慢"))
-        choices.toolTip=L("仅改变偏慢状态标识，不触发弹窗提醒");view.addSubview(choices)
-        let proxy = NSButton(title:ProxyAppChoice.resolve().map { ProxyAppChoice.name($0) } ?? T("选择应用…", "Choose app…"),target:self,action:#selector(chooseProxy))
-        proxy.bezelStyle = .rounded;proxy.controlSize = .small;proxy.font = .systemFont(ofSize:11)
-        proxy.frame=NSRect(x:168,y:167,width:136,height:22)
-        proxy.cell?.lineBreakMode = .byTruncatingTail
-        proxy.toolTip=T("选择要打开的代理应用（不控制连接）", "Choose a proxy app to open; does not control connections")
-        proxy.setAccessibilityLabel(T("选择代理应用", "Choose proxy app"));view.addSubview(proxy)
-        _ = text(T("代理应用", "Proxy app"),168,190,136,11)
+        toggleRow(T("开机启动", "Launch at login"),105,loginStatus == .enabled ? .on : .off,#selector(toggleLogin(_:)))
+        toggleRow(L("单色菜单栏图标"),73,monochrome ? .on : .off,#selector(toggleMonochrome))
+        toggleRow(T("故障提示音", "Failure alert sound"),41,AppPreferences.store.bool(forKey:"sound") ? .on : .off,#selector(toggleSound))
 
-        _ = text(T("周预算 (¥)", "Weekly budget ($)"),16,33,180,11)
-        let budget = NSTextField(frame:NSRect(x:200,y:31,width:104,height:22))
-        budget.controlSize = .small
-        budget.alignment = .right
-        budget.focusRingType = .none
-        budget.placeholderString = T("未设置", "Not set")
-        budget.stringValue = deepseekWeeklyBudget > 0
-            ? UsageCurrency.displayNumber(fromUSD: deepseekWeeklyBudget)
-            : ""
-        budget.target=self;budget.action = #selector(setWeeklyBudget(_:))
-        budget.cell?.sendsActionOnEndEditing = true
-        budget.toolTip=T("所有活跃用量来源共用此预算；合计花费达到该金额后圆环显示为 0，每周一 00:00 重置", "All active usage sources share this budget; the ring reaches zero when combined spend meets it, resetting Monday 00:00")
-        budget.setAccessibilityLabel(T("共享周预算（人民币）", "Shared weekly budget in dollars"))
-        budgetField = budget
-        view.addSubview(budget)
-
-        let note = loginError ?? (loginStatus == .requiresApproval ? T("请在系统设置的登录项中允许启动", "Allow AI Dock in System Settings > Login Items") : L("自动更新：额度 5 分钟 · 网络状态 30 秒"))
-        let footer=text(note,16,3,216,9);footer.textColor = .aidockSecondary
+        let status = loginStatus == .requiresApproval
+            ? T("请在系统设置的登录项中允许启动", "Allow AI Dock in System Settings > Login Items")
+            : T("额度每 5 分钟更新 · 网络每 30 秒", "Quota every 5 min · Network every 30 s")
+        let note = loginError ?? status
+        let footer=text(note,16,6,221,10);footer.textColor = .secondaryLabelColor
         footer.lineBreakMode = .byTruncatingTail;footer.toolTip=note
-        let branding=text("AI Dock 1.0",240,3,64,9)
+        let branding=text("AI Dock 1.0",240,6,64,10)
         branding.alignment = .right;branding.textColor = .secondaryLabelColor
         branding.toolTip = "AI Dock " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.0")
             + " · " + (Bundle.main.object(forInfoDictionaryKey:"AIDockCommit") as? String ?? "dev")
@@ -1782,48 +2271,101 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func dashboardView(state: ProbeState) -> NSView {
         refreshGlyph.removeFromSuperview()
         refreshGlyph.isHidden = false
-        let cards = usageCards.isEmpty ? [UsageCardKind.codex] : usageCards
-        // 66 pt cards sit 8 pt apart. With connectivity visible, the lowest
-        // starts at 56 pt; otherwise it sits 8 pt above the popover edge.
-        let baseCardY: CGFloat = proxyRunning ? 56 : 8
-        let baseHeight: CGFloat = proxyRunning ? 168 : 126
-        let height = baseHeight + CGFloat(max(0, cards.count - 1)) * 74
+        let cards = usageCards
+        let month = providerMonth
+        let showBudget = showsBudget
+        let gap: CGFloat = 8
+        let showNetwork = showConnectivity
+        let bottom: CGFloat = showNetwork ? 38 : 8
+        let budgetHeight: CGFloat = 52
+        func cardHeight(_ kind: UsageCardKind) -> CGFloat {
+            switch kind {
+            case .codex: return 80
+            case .ccSwitch: return 60
+            case .magpie: return month == nil ? 60 : 98
+            }
+        }
+        let sourceHeight = cards.map(cardHeight).reduce(0, +) + CGFloat(cards.count - 1) * gap
+        let height = 50 + sourceHeight + (showBudget ? budgetHeight + gap : 0) + bottom
         let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: height))
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ size: CGFloat, _ color: NSColor = .labelColor, _ weight: NSFont.Weight = .regular) -> NSTextField {
             let field = NSTextField(labelWithString: text)
             field.font = .systemFont(ofSize: size, weight: weight)
             field.textColor = color
-            field.frame = NSRect(x: x, y: y, width: width, height: 24)
+            field.frame = NSRect(x: x, y: y, width: width, height: 18)
+            field.lineBreakMode = .byTruncatingTail
             view.addSubview(field)
             return field
         }
 
-        for (index, card) in cards.enumerated() {
-            let y = baseCardY + CGFloat(cards.count - 1 - index) * 74
+        var top = height - 50
+        for card in cards {
+            let y = top - cardHeight(card)
             switch card {
             case .codex:
-                addCodexCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+                addSourceCard(to: view, identifier: "codex-quota-card", y: y, height: top - y)
+                addCodexCard(to: view, y: y, label: label)
             case .ccSwitch:
-                addCCSwitchUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+                addSourceCard(to: view, identifier: "cc-switch-usage-card", y: y, height: top - y)
+                addCCSwitchUsageCard(y: y, label: label)
             case .magpie:
-                addMagpieUsageCard(to: view, y: y, label: { label($0, $1, $2, $3, $4, $5, $6) })
+                addSourceCard(to: view, identifier: "magpie-usage-card", y: y, height: top - y)
+                addMagpieUsageCard(to: view, y: y, top: top, month: month, label: label)
+            }
+            top = y - gap
+        }
+        if showBudget {
+            let budget = sharedBudgetRemaining
+            addSourceCard(to: view, identifier: "shared-budget-card", y: bottom, height: budgetHeight)
+            let period = BudgetPeriod.selected
+            let description = menuQuotaText + " · " + period.resetText
+            let title = label(period.label + T("剩余", " left"), 16, bottom + 24, 206, 12, .labelColor, .medium)
+            let value = budget.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
+            let percent = label(value, 224, bottom + 24, 68, 13, .labelColor, .semibold)
+            percent.alignment = .right
+            title.toolTip = description
+            percent.toolTip = description
+            if let budget {
+                let track = UsageTrackBackgroundView(y: bottom + 12, remaining: budget, description: description)
+                track.identifier = NSUserInterfaceItemIdentifier("shared-budget")
+                view.addSubview(track)
+            } else {
+                let note = T("等待完整用量与定价数据", "Waiting for usage and pricing data")
+                _ = label(note, 16, bottom + 4, 276, 11, .secondaryLabelColor)
             }
         }
 
-        if proxyRunning {
-            let targets: [(String, Bool, Int?, Bool)] = [("ChatGPT", checked, latency, probeBusy), ("Google", googleChecked, googleLatency, googleBusy)]
-            for (index, target) in targets.enumerated() {
-                let x = CGFloat(6 + index * 152)
-                let current = ProbeState.state(checked: target.1, latency: target.2, threshold: threshold)
-                _ = label(target.0, x, 24, 144, 11, .aidockSecondary, .medium)
-                let swatch = NSView(frame: NSRect(x: x + 3, y: 19, width: 7, height: 14))
+        if showNetwork {
+            func reading(_ name: String, value: String, status: ProbeState, detail: String, x: CGFloat, width: CGFloat) {
+                let swatch = NSView(frame: NSRect(x: x, y: 19, width: 7, height: 7))
                 swatch.wantsLayer = true
                 swatch.layer?.cornerRadius = 3.5
-                swatch.layer?.backgroundColor = current.color.cgColor
+                swatch.layer?.backgroundColor = status == .unknown ? NSColor.secondaryLabelColor.cgColor : status.color.cgColor
                 view.addSubview(swatch)
-                let value = target.3 ? L("检测中…") : !target.1 ? L("等待检测") : target.2.map { "\($0) ms · \($0 > threshold ? L("偏慢") : L("正常"))" } ?? L("— · 未连通")
-                let result = label(value, x + 15, 9, 129, 12)
-                result.toolTip = L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。")
+                let resultWidth = max(55, ceil((value as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)]).width) + 5)
+                let title = label(name, x + 11, 12, width - 11 - resultWidth, 11, .labelColor, .medium)
+                let result = label(value, x + width - resultWidth, 12, resultWidth, 11, .secondaryLabelColor)
+                result.alignment = .right
+                title.toolTip = detail
+                result.toolTip = detail
+                result.setAccessibilityLabel(detail)
+            }
+            func https(_ name: String, checked: Bool, latency: Int?, busy: Bool, x: CGFloat) {
+                let status = busy ? ProbeState.unknown : ProbeState.state(checked: checked, latency: latency, threshold: threshold)
+                let value = busy ? L("检测中…") : !checked ? L("等待检测") : latency.map { "\($0) ms" } ?? L("未连通")
+                let detail = probeLabel(name, checked: checked && !busy, latency: latency, threshold: threshold)
+                reading(name, value: value, status: status, detail: detail + "\n" + L("独立 HTTPS 请求耗时，沿系统网络和当前代理规则访问；不同域名可能走不同路由。可达不代表 VPN 已连接或 Codex 会话正常。"), x: x, width: 129)
+            }
+            let withGoogle = proxyRunning
+            if let apiObservation {
+                reading(apiObservation.title, value: apiObservation.value, status: state,
+                        detail: apiObservation.detail, x: 15, width: withGoogle ? 129 : 278)
+            } else {
+                https("ChatGPT", checked: checked, latency: latency, busy: probeBusy, x: 15)
+            }
+            if withGoogle {
+                view.addSubview(PanelSeparatorView(frame: NSRect(x: 154, y: 15, width: 1, height: 14)))
+                https("Google", checked: googleChecked, latency: googleLatency, busy: googleBusy, x: 171)
             }
         }
 
@@ -1851,80 +2393,52 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private func addCodexCard(to view: NSView, y: CGFloat,
                               label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        let quotaCard=UsageCardView(frame:NSRect(x:6,y:y,width:296,height:66))
-        quotaCard.identifier = NSUserInterfaceItemIdentifier("codex-quota-card")
-        view.addSubview(quotaCard)
         let quotaTitleColor: NSColor = weeklyRemaining == nil ? .secondaryLabelColor : .labelColor
-        _ = label("Codex", 16, y + 34, 180, 13, quotaTitleColor, .semibold)
-        let percentage = label(weeklyRemaining.map { "\(Int(($0 * 100).rounded()))%" } ?? "—", 214, y + 34, 78, 12, .aidockSecondary, .regular)
+        _ = label("Codex", 16, y + 52, 50, 13, quotaTitleColor, .semibold)
+        let percentage = label(weeklyRemaining.map { "\(Int(($0 * 100).rounded()))%" } ?? "—", 214, y + 52, 78, 13, .labelColor, .semibold)
         percentage.alignment = .right
         percentage.setAccessibilityLabel(weeklyRemaining.map { T("Codex 本周剩余额度 \(Int(($0 * 100).rounded()))%", "Codex weekly remaining: \(Int(($0 * 100).rounded()))%") } ?? L("Codex 本周额度不可用"))
-        let trackY = y + 31
-        let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:trackY,width:272,height:6))
-        track.toolTip = L("Codex 本周剩余额度；不是已用额度")
+        _ = label(T("本周剩余", "Weekly quota left"), 66, y + 51, 140, 11, .secondaryLabelColor, .regular)
         if let remaining = weeklyRemaining {
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * min(1,max(0,remaining)),height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
-            track.addSubview(fill)
+            let track = UsageTrackBackgroundView(y: y + 37, remaining: min(1, max(0, remaining)),
+                                                 description: L("Codex 本周剩余额度；不是已用额度"))
+            view.addSubview(track)
         }
-        view.addSubview(track)
         let quotaDetail = weeklyRemaining == nil
             ? (quotaBusy ? L("正在读取 Codex 额度…") : (snapshot.displayLines.first ?? L("当前账户未提供周额度")))
             : Quota.countdown(snapshot.resetsAt)
         var details = [quotaDetail]
         if let credits=snapshot.resetCredits { details.append(T("可用重置 \(credits) 次", "Available resets: \(credits)")) }
         if snapshot.ordinaryUsageAllowed == false { details.insert(L("常规额度暂不可用"),at:0) }
-        let detail = label(details.joined(separator:" · "),16,y,276,10,.aidockSecondary,.regular)
+        let detail = label(details.joined(separator:" · "), 16, y + 8, 276, 11, .secondaryLabelColor, .regular)
         detail.lineBreakMode = .byTruncatingTail
         detail.toolTip = details.joined(separator:"\n")
         detail.setAccessibilityLabel(details.joined(separator:"；"))
     }
-    private func addSourceCard(to view: NSView, identifier: String, y: CGFloat) {
-        let card = UsageCardView(frame:NSRect(x:6,y:y,width:296,height:66))
+    private func addSourceCard(to view: NSView, identifier: String, y: CGFloat, height: CGFloat) {
+        let card = UsageCardView(frame:NSRect(x:6,y:y,width:296,height:height))
         card.identifier = NSUserInterfaceItemIdentifier(identifier)
         view.addSubview(card)
     }
-    private func addCCSwitchUsageCard(to view: NSView, y: CGFloat,
+    private func addCCSwitchUsageCard(y: CGFloat,
                                       label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        addSourceCard(to: view, identifier: "cc-switch-usage-card", y: y)
         let titleColor: NSColor = usage.available ? .labelColor : .secondaryLabelColor
-        let title = label(T("cc-switch · 用量", "cc-switch · usage"), 16, y + 34, 180, 13, titleColor, .semibold)
-        title.lineBreakMode = .byTruncatingTail
-        let budget = deepseekWeeklyBudget
-        let remaining = sharedBudgetRemaining
-        let valueText: String
-        if let remaining = remaining { valueText = "\(Int((remaining * 100).rounded()))%" }
-        else if usage.available { valueText = CCSwitchUsageSnapshot.costText(usage.todaySpend) }
-        else { valueText = "—" }
-        let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
+        let title = label("cc-switch", 16, y + 32, 90, 13, titleColor, .semibold)
+        let spend = CCSwitchUsageSnapshot.costText(usage.todaySpend)
+        let value = label(usage.available ? T("今日 \(spend)", "Today \(spend)") : "—",
+                          106, y + 32, 186, 13, titleColor, .medium)
         value.alignment = .right
-        if let remaining = remaining {
-            value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))", "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
-            track.addSubview(fill)
-            view.addSubview(track)
-        } else {
-            value.setAccessibilityLabel(T("cc-switch 今日花费 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "cc-switch spend today: \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
-        }
         var parts: [String] = []
         if !usage.available {
             parts.append(usageBusy ? L("正在读取 cc-switch 用量…") : (usage.note ?? L("cc-switch 用量不可用")))
         } else {
-            parts.append(T("今日 \(CCSwitchUsageSnapshot.costText(usage.todaySpend))", "Today \(CCSwitchUsageSnapshot.costText(usage.todaySpend))"))
-            if usage.totalTokensToday > 0 { parts.append("\(CCSwitchUsageSnapshot.tokenText(usage.totalTokensToday)) tokens") }
-            if usage.todayRequests > 0 { parts.append(T("\(usage.todayRequests) 次", "\(usage.todayRequests) requests")) }
+            parts.append("\(CCSwitchUsageSnapshot.tokenText(usage.totalTokensToday)) tokens")
+            parts.append(T("\(usage.todayRequests) 次", "\(usage.todayRequests) requests"))
             if usage.insufficientToday > 0 { parts.append(T("402 ×\(usage.insufficientToday)", "402 ×\(usage.insufficientToday)")) }
             if usage.isStale { parts.append(L("数据偏旧")) }
         }
         let detailText = parts.joined(separator: " · ")
-        let detail = label(detailText, 16, y, 276, 10, .aidockSecondary, .regular)
+        let detail = label(detailText, 16, y + 8, 276, 11, .secondaryLabelColor, .regular)
         detail.lineBreakMode = .byTruncatingTail
         var tip: [String] = [T("来源：cc-switch 本地用量记录（只读，不含密钥）", "Source: cc-switch local usage (read-only, no credentials)")]
         if usage.available {
@@ -1934,10 +2448,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          "This week: \(CCSwitchUsageSnapshot.costText(usage.weekSpend)) · input \(usage.weekInput) · output \(usage.weekOutput) · \(usage.weekRequests) requests"))
             if usage.providerCount > 0 {
                 tip.append(T("\(usage.providerCount) 个供应商", "\(usage.providerCount) providers"))
-            }
-            if let remaining = remaining {
-                tip.append(T("共享周预算 \(CCSwitchUsageSnapshot.costText(budget))，所有来源合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
-                             "Shared weekly budget \(CCSwitchUsageSnapshot.costText(budget)), combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
             }
             if let last = usage.lastUpdated {
                 let formatter = DateFormatter(); formatter.dateFormat = "M/d HH:mm"
@@ -1950,63 +2460,78 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tip.append(note)
         }
         detail.toolTip = tip.joined(separator: "\n")
+        title.toolTip = detail.toolTip
+        value.toolTip = detail.toolTip
         detail.setAccessibilityLabel(tip.joined(separator: "；"))
     }
-    private func addMagpieUsageCard(to view: NSView, y: CGFloat,
+    private func addMagpieUsageCard(to view: NSView, y: CGFloat, top: CGFloat, month: MagpieAllowance.MonthlyQuota?,
                                     label: (String, CGFloat, CGFloat, CGFloat, CGFloat, NSColor, NSFont.Weight) -> NSTextField) {
-        addSourceCard(to: view, identifier: "magpie-usage-card", y: y)
         let titleColor: NSColor = magpieUsage.available ? .labelColor : .secondaryLabelColor
-        let title = label(T("Magpie · 用量", "Magpie · usage"), 16, y + 34, 180, 13, titleColor, .semibold)
-        title.lineBreakMode = .byTruncatingTail
-        let valueText = magpieUsage.available
-            ? CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)
-            : "—"
-        let value = label(valueText, 214, y + 34, 78, 12, .aidockSecondary, .regular)
+        let allowance = magpieUsage.allowance
+        let title = label("Magpie", 16, top - 28, 76, 13, titleColor, .semibold)
+        let value = label(allowance?.summary ?? T("余额 —", "Balance —"), 92, top - 28, 200, 13, titleColor, .medium)
         value.alignment = .right
-        if let remaining = sharedBudgetRemaining {
-            value.stringValue = "\(Int((remaining * 100).rounded()))%"
-            value.setAccessibilityLabel(T("共享周预算剩余 \(Int((remaining * 100).rounded()))%，本周合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))",
-                                          "Shared weekly budget remaining: \(Int((remaining * 100).rounded()))%; combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))"))
-            let track = UsageTrackBackgroundView(frame:NSRect(x:18,y:y + 31,width:272,height:6))
-            track.toolTip = T("所有活跃用量来源共用的周预算剩余", "Weekly budget remaining across all active usage sources")
-            let fill = NSView(frame:NSRect(x:0,y:0,width:272 * remaining,height:6))
-            fill.wantsLayer = true
-            fill.layer?.cornerRadius = 3
-            fill.layer?.backgroundColor = (remaining <= 0 ? NSColor.systemRed : remaining <= 0.2 ? NSColor.systemOrange : NSColor.controlAccentColor).cgColor
-            track.addSubview(fill)
+        if let month {
+            let percent = Int((month.remaining * 100).rounded())
+            let reset = month.resetsAt.formatted(date: .abbreviated, time: .shortened)
+            let description = T("本月额度剩余 \(percent)%，\(reset) 重置", "Monthly quota: \(percent)% remaining, resets \(reset)")
+            let caption = label(T("本月额度剩余", "Monthly quota left"), 16, y + 46, 206, 12, .labelColor, .regular)
+            let percentage = label("\(percent)%", 224, y + 46, 68, 13, .labelColor, .semibold)
+            caption.toolTip = description
+            percentage.toolTip = description
+            percentage.alignment = .right
+            let track = UsageTrackBackgroundView(y: y + 33, remaining: month.remaining, description: description)
+            track.identifier = NSUserInterfaceItemIdentifier("magpie-monthly-quota")
             view.addSubview(track)
-        } else {
-            value.setAccessibilityLabel(T("Magpie 今日花费 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
-                                          "Magpie spend today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
         }
         var parts: [String] = []
         if !magpieUsage.available {
-            parts.append(magpieUsageBusy ? L("正在读取 Magpie 用量…") : (magpieUsage.note ?? L("Magpie 用量不可用")))
+            parts.append(magpieUsageBusy ? T("正在读取 Magpie 用量…", "Reading Magpie usage…") : (magpieUsage.note ?? T("Magpie 用量不可用", "Magpie usage unavailable")))
         } else {
-            parts.append(T("今日 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
-                           "Today \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+            if magpieUsage.todayUnpriced > 0 {
+                parts.append(T("今日 \(magpieUsage.todayCalls) 次", "\(magpieUsage.todayCalls) calls today"))
+                parts.append(T("\(magpieUsage.todayUnpriced) 次未定价", "\(magpieUsage.todayUnpriced) unpriced"))
+            } else {
+                parts.append(T("今日 \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))",
+                               "Today \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend))"))
+            }
             if magpieUsage.totalTokensToday > 0 {
                 parts.append("\(CCSwitchUsageSnapshot.tokenText(magpieUsage.totalTokensToday)) tokens")
             }
-            if magpieUsage.todayCalls > 0 {
+            if magpieUsage.todayCalls > 0 && magpieUsage.todayUnpriced == 0 {
                 parts.append(T("\(magpieUsage.todayCalls) 次", "\(magpieUsage.todayCalls) requests"))
             }
             if magpieUsage.todayErrors > 0 {
                 parts.append(T("错误 ×\(magpieUsage.todayErrors)", "errors ×\(magpieUsage.todayErrors)"))
             }
         }
-        let detail = label(parts.joined(separator: " · "), 16, y, 276, 10, .aidockSecondary, .regular)
+        let detail = label(parts.joined(separator: " · "), 16, y + 8, 276, 11, .secondaryLabelColor, .regular)
         detail.lineBreakMode = .byTruncatingTail
-        var tip: [String] = [T("来源：Magpie 本地聚合用量（只读，不含密钥）", "Source: Magpie local usage aggregate (read-only, no credentials)")]
+        var tip = [T("来源：Magpie 本地用量与额度", "Source: Magpie local usage and quotas")]
+        if let allowance {
+            tip.append("\(allowance.provider) · \(allowance.readTimeText)")
+            if allowance.isStale(at: Date()) {
+                tip.append(T("余量数据已过期，请刷新。", "Allowance out of date. Refresh to update."))
+            } else {
+                let readings = [allowance.balance].compactMap { $0 } + allowance.windows
+                tip.append(readings.joined(separator: " · "))
+            }
+        } else if magpieUsage.allowanceReadFailed {
+            tip.append(T("Magpie 额度接口暂时不可用，请稍后刷新。", "Magpie quotas unavailable. Try refreshing later."))
+        } else if magpieUsage.available {
+            tip.append(T("暂无可匹配的上游余量，请检查 Magpie 的供应商余额设置。", "No matching allowance. Check the provider balance settings in Magpie."))
+        }
+        if magpieUsage.weekUnpriced > 0 {
+            tip.append(T("本周有 \(magpieUsage.weekUnpriced) 次请求缺少价格。",
+                         "\(magpieUsage.weekUnpriced) requests lack prices this week."))
+        }
+        value.toolTip = tip.joined(separator: "\n")
+        title.toolTip = value.toolTip
         if magpieUsage.available {
             tip.append(T("今日：\(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)) · 输入 \(magpieUsage.todayInput) · 输出 \(magpieUsage.todayOutput) · 缓存读取 \(magpieUsage.todayCacheRead) · \(magpieUsage.todayCalls) 次",
                          "Today: \(CCSwitchUsageSnapshot.costText(magpieUsage.todaySpend)) · input \(magpieUsage.todayInput) · output \(magpieUsage.todayOutput) · cache read \(magpieUsage.todayCacheRead) · \(magpieUsage.todayCalls) requests"))
             tip.append(T("本周：\(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · 输入 \(magpieUsage.weekInput) · 输出 \(magpieUsage.weekOutput) · 缓存读取 \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) 次",
                          "This week: \(CCSwitchUsageSnapshot.costText(magpieUsage.weekSpend)) · input \(magpieUsage.weekInput) · output \(magpieUsage.weekOutput) · cache read \(magpieUsage.weekCacheRead) · \(magpieUsage.weekCalls) requests"))
-            if let remaining = sharedBudgetRemaining {
-                tip.append(T("共享周预算 \(CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget))，所有来源合计已用 \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend))，剩余 \(Int((remaining * 100).rounded()))%；每周一 00:00 重置",
-                             "Shared weekly budget \(CCSwitchUsageSnapshot.costText(deepseekWeeklyBudget)), combined weekly spend \(CCSwitchUsageSnapshot.costText(combinedWeeklySpend)), \(Int((remaining * 100).rounded()))% remaining; resets Monday 00:00"))
-            }
             if magpieUsage.todayErrors > 0 {
                 tip.append(T("今日有 \(magpieUsage.todayErrors) 次请求错误", "\(magpieUsage.todayErrors) request errors today"))
             }
@@ -2019,8 +2544,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func launcherView() -> NSView {
         let proxy = ProxyAppChoice.resolve()
         let isClash = proxy.map { Bundle(url:$0)?.bundleIdentifier == "io.github.clash-verge-rev.clash-verge-rev" || ProxyAppChoice.name($0).lowercased().hasPrefix("clash") } ?? false
-        let proxyTitle = proxy.map { T("打开 \(isClash ? "Clash" : ProxyAppChoice.name($0))", "Open \(isClash ? "Clash" : ProxyAppChoice.name($0))") } ?? T("选择应用", "Choose app")
-        let proxyShort = isClash ? "Clash" : T("代理", "Proxy")
+        let proxyTitle = proxy.map { T("打开 \(ProxyAppChoice.name($0))", "Open \(ProxyAppChoice.name($0))") }
+            ?? T("选择 VPN 应用…", "Choose VPN app…")
         var entries: [(title: String, short: String, symbol: String, resource: String?, action: Selector)] = []
         if codexRunning {
             entries.append((L("打开 Codex"), "Codex", "terminal", "LauncherCodex", #selector(openCodex)))
@@ -2031,16 +2556,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if showMagpieUsage {
             entries.append((T("打开 Magpie", "Open Magpie"), "Magpie", "chart.bar.xaxis", nil, #selector(openMagpie)))
         }
-        if proxyRunning {
-            let compactProxyShort = entries.count + 1 >= 3 ? T("代理", "Proxy") : proxyShort
-            entries.append((proxyTitle, compactProxyShort, "lock.shield", isClash ? "LauncherClash" : "ProxyNeutral", #selector(openClash)))
-        }
-        let rows = entries.count > 3 ? 2 : 1
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: rows == 2 ? 96 : 52))
-        let buttonWidth: CGFloat = entries.count == 1 ? 296 : entries.count == 3 ? 96 : 144
-        let gap: CGFloat = entries.count == 3 ? 6 : 8
+        let proxyIndex = entries.count
+        entries.append((proxyTitle, "", "lock.shield", isClash ? "LauncherClash" : nil, #selector(openProxy)))
+        let twoRows = proxyIndex == 3
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 308, height: twoRows ? 100 : 52))
+        let diameter: CGFloat = 40
+        let gap: CGFloat = 8
+        let rowWidth = view.bounds.width - 12
         let compact = entries.count >= 3
         for (index, entry) in entries.enumerated() {
+            let isProxy = index == proxyIndex
             let button = HoverButton(title: entry.title, target: self, action: entry.action)
             button.bezelStyle = .push
             if compact { button.controlSize = .large }
@@ -2052,7 +2577,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let iconSize: CGFloat = compact ? 16 : 20
             if let resource = entry.resource, let iconURL = Bundle.main.url(forResource: resource, withExtension: "svg"), let icon = NSImage(contentsOf: iconURL) {
                 // Clash source has ~9% inset on each side; normalize visible mark size.
-                let size: CGFloat = resource == "LauncherClash" ? (compact ? 20 : 24) : iconSize
+                let size: CGFloat = isProxy ? 22 : iconSize
                 icon.size = NSSize(width: size, height: size)
                 icon.isTemplate = true
                 button.image = icon
@@ -2061,15 +2586,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if image == nil && entry.symbol == "switch.2" {
                     image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
                 }
-                button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: compact ? 14 : 18, weight: .regular))
+                let pointSize: CGFloat = isProxy ? 17 : (compact ? 14 : 18)
+                button.image = image?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular))
             }
-            button.imagePosition = .imageLeading
             button.imageScaling = .scaleProportionallyDown
-            let column = rows == 2 ? index % 2 : index
-            let row = rows == 2 ? index / 2 : 0
-            button.frame = NSRect(x: 6 + CGFloat(column) * (buttonWidth + gap),
-                                  y: rows == 2 && row == 0 ? 50 : 6,
-                                  width: buttonWidth, height: 40)
+            if isProxy {
+                button.identifier = NSUserInterfaceItemIdentifier("vpn-launcher")
+                button.imagePosition = .imageOnly
+                button.frame = NSRect(x: 6 + rowWidth - diameter, y: 6, width: diameter, height: diameter)
+            } else {
+                let topRow = twoRows && index < 2
+                let width = topRow ? rowWidth : rowWidth - diameter - gap
+                let paired = topRow || proxyIndex == 2
+                let buttonWidth = paired ? (width - gap) / 2 : width
+                button.imagePosition = .imageLeading
+                button.frame = NSRect(x: 6 + CGFloat(index % 2) * (buttonWidth + gap),
+                                      y: topRow ? 54 : 6, width: buttonWidth, height: diameter)
+            }
             button.cell?.wraps = false
             button.cell?.isScrollable = true
             button.cell?.lineBreakMode = .byTruncatingTail
@@ -2104,18 +2637,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             trackMagpie(application)
             checkMagpieUsage()
         }
-        if ProxyAppChoice.matches(application) {
-            if application.isTerminated {
-                latency = nil
-                googleLatency = nil
-                checked = false
-                googleChecked = false
-                recentFailures = []
-            } else {
-                checkProxy()
-                checkGoogle()
-            }
+        let proxyChanged = ProxyAppChoice.matches(application)
+        if proxyChanged || CCSwitchApp.matches(application) || MagpieApp.matches(application) {
+            checkPrimary(reselect: true)
         }
+        if proxyChanged { checkGoogle() }
         refreshMenu(forcePanel: true)
     }
     private func installSettingsClickMonitor() {
@@ -2181,6 +2707,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, !self.showCCSwitchUsage else { return }
                 self.usage = CCSwitchUsageSnapshot()
                 self.usageBusy = false
+                self.checkPrimary(reselect: true)
                 self.refreshMenu(forcePanel: true)
             }
         }
@@ -2201,79 +2728,127 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self, !self.showMagpieUsage else { return }
                 self.magpieUsage = MagpieUsageSnapshot()
                 self.magpieUsageBusy = false
+                self.checkPrimary(reselect: true)
                 self.refreshMenu(forcePanel: true)
             }
         }
         magpieProcessSource = source
         source.resume()
     }
+    @objc func dayChanged(_ notification: Notification) {
+        usage = CCSwitchUsageSnapshot()
+        magpieUsage = MagpieUsageSnapshot(allowance: magpieUsage.allowance)
+        refreshMenu()
+        checkUsage()
+        checkMagpieUsage()
+    }
     func armWakeRefresh() {
         guard wakeCoalescer.allows() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeGraceSeconds) { [weak self] in
             guard let self = self, !self.manualRefresh else { return }
-            self.checkQuota(); self.checkProxy(); self.checkGoogle(); self.checkUsage(); self.checkMagpieUsage()
+            self.checkQuota(); self.checkPrimary(); self.checkGoogle(); self.checkUsage(); self.checkMagpieUsage()
         }
     }
     @objc func refresh() {
         guard !manualRefresh else { return }
         refreshFinished = nil
         manualRefresh = true
-        checkQuota(); checkProxy(); checkGoogle(); checkUsage(); checkMagpieUsage()
+        checkQuota(); checkPrimary(); checkGoogle(); checkUsage(); checkMagpieUsage()
         refreshMenu()
     }
     func checkQuota() { guard !quotaBusy else{return};quotaBusy=true
         DispatchQueue.global(qos:.utility).async { let result=fetchQuota();DispatchQueue.main.async { self.snapshot=result;self.quota=result.lines;self.weeklyRemaining=result.weeklyRemaining;self.quotaBusy=false;self.refreshMenu() } }
     }
-    func checkUsage() { guard showCCSwitchUsage, !usageBusy else{return};usageBusy=true
-        DispatchQueue.global(qos:.utility).async {
-            let result=CCSwitchUsageStore.read()
-            DispatchQueue.main.async { self.usage=result;self.usageBusy=false;self.refreshMenu() }
+    func checkUsage() {
+        guard showCCSwitchUsage, !usageBusy else { return }
+        usageBusy = true
+        let started = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let result = CCSwitchUsageStore.read(now: started)
+            DispatchQueue.main.async {
+                self.usageBusy = false
+                guard Calendar.current.isDateInToday(started) else {
+                    self.checkUsage()
+                    return
+                }
+                self.usage = result
+                self.refreshMenu()
+            }
         }
     }
     func checkMagpieUsage() {
         guard showMagpieUsage, !magpieUsageBusy else { return }
         magpieUsageBusy = true
+        let includeMonth = BudgetPeriod.selected == .month && BudgetPeriod.month.amount > 0
+        let started = Date()
         DispatchQueue.global(qos: .utility).async {
-            let result = MagpieUsageStore.read()
+            let result = MagpieUsageStore.read(includeMonth: includeMonth)
             DispatchQueue.main.async {
-                self.magpieUsage = result
                 self.magpieUsageBusy = false
+                guard Calendar.current.isDateInToday(started) else {
+                    self.checkMagpieUsage()
+                    return
+                }
+                self.magpieUsage = result
+                // A period change can arrive while the standard usage read is in flight.
+                if !includeMonth && BudgetPeriod.selected == .month && BudgetPeriod.month.amount > 0 {
+                    self.checkMagpieUsage()
+                }
                 self.refreshMenu()
             }
         }
     }
-    func checkProxy() {
-        guard proxyRunning else {
-            checked = false; latency = nil; probeBusy = false
-            refreshMenu()
-            return
-        }
-        guard !probeBusy else{return};probeBusy=true
-        DispatchQueue.global(qos:.utility).async { let value=probe();DispatchQueue.main.async {
-            self.latency=value;self.checked=true;self.probeBusy=false
-            self.recentFailures.append(value == nil);self.recentFailures=Array(self.recentFailures.suffix(10))
-            self.refreshMenu()
-            // Connectivity failures are reported by the menu-bar lamp and the panel
-            // only. There is no modal alert; the optional sound stays opt-in and is
-            // confirmed by a second failed probe, so a flapping link cannot beep
-            // on every transient miss.
-            if self.reminder.record(reachable: value != nil) {
-                if AppPreferences.store.bool(forKey:"sound") { NSSound.beep() }
+    func checkPrimary(reselect: Bool = false) {
+        guard !probeBusy || reselect else { return }
+        primaryGeneration += 1
+        let generation = primaryGeneration
+        let magpie = showMagpieUsage
+        let ccSwitch = showCCSwitchUsage
+        let useHTTPS = proxyRunning
+        probeBusy = true
+        DispatchQueue.global(qos: .utility).async {
+            let sample = APIObservation.latest(magpie: magpie, ccSwitch: ccSwitch)
+            let httpsLatency = sample == nil && useHTTPS ? probe(.chatGPT) : nil
+            DispatchQueue.main.async {
+                guard generation == self.primaryGeneration else { return }
+                self.probeBusy = false
+                self.applyPrimary(sample, httpsChecked: useHTTPS && sample == nil, httpsLatency: httpsLatency)
+                self.refreshMenu()
             }
-            self.refreshMenu()
-        } }
+        }
+    }
+    func applyPrimary(_ sample: APIObservation?, httpsChecked: Bool, httpsLatency: Int?) {
+        let previous = apiObservation
+        apiObservation = sample
+        checked = httpsChecked
+        latency = httpsLatency
+        if previous?.source != sample?.source || previous?.provider != sample?.provider || (sample == nil && !httpsChecked) {
+            recentFailures.removeAll()
+            reminder = FailureReminder(lastAlert: reminder.lastAlert)
+        }
+        // Polling the same request twice must never count as two failures.
+        guard sample != previous || httpsChecked else { return }
+        let reachable = sample?.succeeded ?? (httpsLatency != nil)
+        recentFailures.append(!reachable)
+        recentFailures = Array(recentFailures.suffix(10))
+        if reminder.record(reachable: reachable), AppPreferences.store.bool(forKey: "sound") {
+            NSSound.beep()
+        }
     }
     func checkGoogle() {
         guard proxyRunning else {
+            googleGeneration += 1
             googleChecked = false; googleLatency = nil; googleBusy = false
             refreshMenu()
             return
         }
         guard !googleBusy else { return }
         googleBusy = true
+        let generation = googleGeneration
         DispatchQueue.global(qos: .utility).async {
             let value = probe(.google)
             DispatchQueue.main.async {
+                guard generation == self.googleGeneration else { return }
                 self.googleLatency = value
                 self.googleChecked = true
                 self.googleBusy = false
@@ -2287,6 +2862,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
     @objc func chooseProxy() {
+        _ = selectProxyApplication()
+        togglePanel()
+        settingsOpen = true
+        refreshMenu()
+    }
+    private func selectProxyApplication() -> URL? {
         popover.performClose(nil)
         let panel=NSOpenPanel()
         panel.title=T("选择代理应用", "Choose proxy app")
@@ -2300,15 +2881,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard ProxyAppChoice.valid(url) else { throw CocoaError(.fileReadUnsupportedScheme) }
                 let data=try url.bookmarkData(options:[],includingResourceValuesForKeys:nil,relativeTo:nil)
                 AppPreferences.store.set(data,forKey:ProxyAppChoice.key)
+                checkPrimary(reselect: true)
+                checkGoogle()
+                return url
             } catch { showLauncherError(T("无法使用这个应用，请重新选择。", "Cannot use this app. Please choose another.")) }
         }
-        togglePanel();settingsOpen=true;refreshMenu()
+        return nil
     }
     func showLauncherError(_ message:String) {
         let alert=NSAlert();alert.messageText=message;alert.addButton(withTitle:L("知道了"));alert.runModal()
     }
-    @objc func openClash() {
-        guard let url=ProxyAppChoice.resolve() else { chooseProxy();return }
+    @objc func openProxy() {
+        guard let url = ProxyAppChoice.resolve() ?? selectProxyApplication() else { return }
         popover.performClose(nil)
         let config = NSWorkspace.OpenConfiguration(); config.activates = true
         NSWorkspace.shared.openApplication(at:url, configuration:config) { _, error in
@@ -2404,20 +2988,29 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.proxyRunningOverride = true
     fixture.usage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = true
-    precondition(fixture.menuQuotaSource == "codex", "Without a cc-switch budget the ring must retain Codex quota")
+    precondition(!fixture.showsBudget, "Without a cc-switch budget the ring must retain Codex quota")
     fixture.ccSwitchUsageVisibilityOverride = false
-    precondition(fixture.menuQuotaSource == "codex")
+    precondition(!fixture.showsBudget)
+    let offSettings = fixture.settingsView()
+    precondition(BudgetPeriod.selected == .off && offSettings.frame.height == 324)
+    precondition(!offSettings.subviews.contains { ($0 as? NSTextField)?.isEditable == true })
+    let periodPicker = offSettings.subviews.compactMap { $0 as? NSSegmentedControl }.first { $0.action == #selector(App.setBudgetPeriod(_:)) }!
+    precondition(periodPicker.segmentCount == 4 && periodPicker.selectedSegment == 0)
+    periodPicker.selectedSegment = 2
+    fixture.setBudgetPeriod(periodPicker)
     let settings = fixture.settingsView()
     precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
-    precondition(settings.frame.size == NSSize(width:320,height:250))
+    precondition(settings.frame.size == NSSize(width: 320, height: 356))
     precondition(settings.subviews.compactMap { $0 as? NSSwitch }.count == 3, "usage sources must not expose manual visibility switches")
     let initialBudgetField = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }!
-    let settingsBranding = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "AI Dock 1.0" }!
-    let thresholdControl = settings.subviews.compactMap { $0 as? NSSegmentedControl }.first!
-    precondition(abs(thresholdControl.frame.midY - initialBudgetField.frame.midY - 25) < 0.5,
-                 "Budget and threshold rows must use the same 25 pt rhythm as Settings")
-    precondition(initialBudgetField.frame.minY - settingsBranding.frame.maxY <= 12,
-                 "Weekly budget must stay close to the Settings footer")
+    let thresholdControl = settings.subviews.compactMap { $0 as? NSSegmentedControl }.first { $0.action == #selector(App.setThresholdChoice(_:)) }!
+    let languageControl = settings.subviews.compactMap { $0 as? NSPopUpButton }.first!
+    let proxyControl = settings.subviews.compactMap { $0 as? NSButton }.first { $0.action == #selector(App.chooseProxy) }!
+    precondition(initialBudgetField.frame.midY - thresholdControl.frame.midY == 32)
+    precondition(languageControl.frame.midY - proxyControl.frame.midY == 32)
+    precondition([thresholdControl, languageControl, proxyControl].allSatisfy {
+        $0.frame.minX == initialBudgetField.frame.minX && $0.frame.maxX == initialBudgetField.frame.maxX
+    }, "Settings controls must align in one column")
     precondition(initialBudgetField.focusRingType == .none,
                  "Budget field must not draw a default focus ring before or after clicking")
     precondition(fixture.popoverContainer.frame.size == NSSize(width:320,height:292))
@@ -2516,23 +3109,23 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.settingsOpen = true
     fixture.refreshMenu()
     precondition(fixture.panelBuildCount == buildsBefore + 2, "Settings must still build while on screen")
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 250))
+    precondition(fixture.popoverContainer.frame.size == settings.frame.size)
     fixture.refreshMenu()
     precondition(fixture.panelBuildCount == buildsBefore + 2, "Background refreshes must preserve the Settings view and text focus")
     let budgetField = settings.subviews.compactMap { $0 as? NSTextField }.first { $0.isEditable }
     let budgetBuildCount = fixture.panelBuildCount
     budgetField?.stringValue = "1.50"
-    if let budgetField { fixture.setWeeklyBudget(budgetField) }
+    if let budgetField { fixture.setBudget(budgetField) }
     precondition(fixture.panelBuildCount == budgetBuildCount, "Committing the budget must not replace the focused text field")
     let committedBudget = AppPreferences.store.double(forKey: "deepseekWeeklyBudget")
     precondition(abs(committedBudget - 1.5 / 6.7) < 0.000001)
     budgetField?.stringValue = ""
-    if let budgetField { fixture.setWeeklyBudget(budgetField) }
+    if let budgetField { fixture.setBudget(budgetField) }
     precondition(abs(AppPreferences.store.double(forKey: "deepseekWeeklyBudget") - committedBudget) < 0.000001,
                  "An incidental empty field must restore the saved budget instead of clearing it")
     precondition(budgetField?.stringValue.isEmpty == false)
     budgetField?.stringValue = "0"
-    if let budgetField { fixture.setWeeklyBudget(budgetField) }
+    if let budgetField { fixture.setBudget(budgetField) }
     precondition(AppPreferences.store.double(forKey: "deepseekWeeklyBudget") == 0,
                  "An explicit zero must still clear the budget")
     fixture.settingsOpen = false
@@ -2555,6 +3148,42 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(probeLabel("Google", checked: true, latency: nil, threshold: 3000).contains("未连通"))
     precondition(probeLabel("Google", checked: false, latency: nil, threshold: 3000).contains("检测中"))
     print("PASS: independent target response validation and compact per-target status labels")
+    let apiTime = Date(timeIntervalSince1970: 1_800_000_000)
+    let apiFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let history = """
+    {"t":"\(apiTime.addingTimeInterval(-25).ISO8601Format())","provider":"relay","status":200,"ms":21000,"ttft_ms":15300}
+    {"t":"\(apiTime.ISO8601Format())","provider":"relay","status":499}
+    {"partial":
+    """
+    try! Data(history.utf8).write(to: apiFile)
+    let good = APIObservation.magpie(from: apiFile, now: apiTime)!
+    precondition(APIObservation.magpie(from: apiFile, now: apiTime.addingTimeInterval(300)) == nil)
+    try? FileManager.default.removeItem(at: apiFile)
+    precondition(good.title == "Relay API" && !good.isRecent(at: apiTime.addingTimeInterval(296)))
+    precondition(good.state == .normal && good.value == "正常" && good.detail.contains("首个 token 等待 15.3 秒"))
+    let untimed = APIObservation(source: .ccSwitch, provider: "other", time: apiTime, status: 204, firstTokenMS: nil)
+    precondition(untimed.state == .normal && untimed.value == "正常" && !untimed.detail.contains("token"))
+    L10n.override = "en"
+    precondition(good.value == "OK" && good.detail.contains("Time to first token 15.3 s"))
+    L10n.override = "zh-Hans"
+    fixture.applyPrimary(good, httpsChecked: false, httpsLatency: nil)
+    let apiPanel = fixture.dashboardView(state: .normal)
+    let apiFields = apiPanel.subviews.compactMap { $0 as? NSTextField }
+    precondition(apiFields.contains { $0.stringValue == "Relay API" && $0.toolTip == good.detail })
+    precondition(apiFields.contains { $0.stringValue == "正常" && $0.toolTip == good.detail })
+    precondition(!apiFields.contains { $0.stringValue.contains("15.3") })
+    precondition(apiFields.contains { $0.stringValue == "Google" } && !apiFields.contains { $0.stringValue == "ChatGPT" })
+    let limited = APIObservation(source: .magpie, provider: "relay", time: apiTime, status: 429, firstTokenMS: nil)
+    fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
+    fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
+    precondition(limited.state == .failed && limited.value == "限流" && fixture.reminder.failures == 1)
+    fixture.proxyRunningOverride = false
+    let standalone = fixture.dashboardView(state: .failed).subviews.compactMap { $0 as? NSTextField }
+    precondition(standalone.contains { $0.stringValue == "限流" } && !standalone.contains { $0.stringValue == "Google" })
+    fixture.proxyRunningOverride = true
+    fixture.applyPrimary(nil, httpsChecked: true, httpsLatency: 120)
+    precondition(fixture.apiObservation == nil && fixture.reminder.failures == 0 && fixture.latency == 120)
+    print("PASS: HTTP-based API status, bilingual first-token tooltip, partial records, expiry, deduplication and fallback")
     let w:[String:Any] = ["usedPercent":19.0,"windowDurationMins":10080,"resetsAt":1794882500.0]
     precondition(Quota.lines(["rateLimits":["primary":w]])[0].contains("81%"))
     precondition(Quota.lines([:]) == ["当前账户未提供额度数据"])
@@ -2630,6 +3259,8 @@ if CommandLine.arguments.contains("--self-test") {
         CREATE TABLE providers (id TEXT NOT NULL, app_type TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (id, app_type));
         CREATE TABLE proxy_request_logs (provider_id TEXT, app_type TEXT, created_at INTEGER, total_cost_usd REAL, input_tokens INTEGER, output_tokens INTEGER, status_code INTEGER, model TEXT);
         INSERT INTO providers VALUES ('p1','claude-desktop','DeepSeek');
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday + 86400),NULL,1,1,200,NULL);
+        INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday + 86400 * 20),1.25,1,1,200,NULL);
         INSERT INTO providers VALUES ('p2','codex','Other');
         INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday),0.10,1000,500,200,'deepseek-flash');
         INSERT INTO proxy_request_logs VALUES ('p1','claude-desktop',\(usageToday - 3600),0.05,200,100,402,'deepseek-flash');
@@ -2640,6 +3271,20 @@ if CommandLine.arguments.contains("--self-test") {
         precondition(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK)
         sqlite3_close(handle)
     }
+    let apiDB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var apiDBHandle: OpaquePointer?
+    precondition(sqlite3_open(apiDB.path, &apiDBHandle) == SQLITE_OK)
+    let apiSQL = """
+    CREATE TABLE proxy_request_logs (provider_id TEXT, created_at INTEGER, status_code INTEGER, first_token_ms INTEGER, data_source TEXT);
+    INSERT INTO proxy_request_logs VALUES ('test',\(usageToday - 10),402,NULL,'proxy');
+    INSERT INTO proxy_request_logs VALUES ('test',\(usageToday - 1),200,100,'import');
+    """
+    precondition(sqlite3_exec(apiDBHandle, apiSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(apiDBHandle)
+    precondition(APIObservation.ccSwitch(from: apiDB, now: usageNow)?.value == "余额不足")
+    precondition(APIObservation.ccSwitch(from: apiDB, now: usageNow.addingTimeInterval(300)) == nil)
+    try? FileManager.default.removeItem(at: apiDB)
+    precondition(APIObservation.ccSwitch(from: usageDB, now: usageNow) == nil)
     let usage = CCSwitchUsageStore.read(now: usageNow, databasePath: usageDB, calendar: usageCalendar)
     precondition(usage.available)
     precondition(abs((usage.todayCost ?? -1) - 5.15) < 0.0001)
@@ -2648,18 +3293,23 @@ if CommandLine.arguments.contains("--self-test") {
     precondition(abs((usage.weekCost ?? -1) - 5.35) < 0.0001)
     precondition(usage.insufficientToday == 1)
     precondition(usage.providerCount == 2 && usage.coversCodex)
-    precondition(abs((usage.budgetRemaining(10.0) ?? -1) - 0.465) < 0.0001)
-    precondition(usage.budgetRemaining(5.35) == 0)
-    precondition(usage.budgetRemaining(0) == nil)
+    precondition(abs((usage.monthSpend ?? -1) - 15.34) < 0.0001)
+    let nextMonth = usageCalendar.date(from: DateComponents(year: 2027, month: 1, day: 1))!
+    let rollover = CCSwitchUsageStore.read(now: nextMonth, databasePath: usageDB, calendar: usageCalendar)
+    precondition(rollover.monthSpend == 0 && rollover.todaySpend == 0 && rollover.weekSpend == 1.25)
+    let partial = CCSwitchUsageStore.read(now: usageNow.addingTimeInterval(86400), databasePath: usageDB, calendar: usageCalendar)
+    precondition(partial.monthSpend == nil && partial.weekSpend == nil && partial.todaySpend == nil)
+    precondition(BudgetPeriod.monthStart(usageNow, calendar: usageCalendar) == usageCalendar.date(from: DateComponents(year: 2026, month: 12, day: 1)))
     let emptyUsage = CCSwitchUsageSnapshot(available: true)
     precondition(emptyUsage.todaySpend == 0 && emptyUsage.weekSpend == 0)
-    precondition(emptyUsage.budgetRemaining(1) == 1, "No usage this week leaves the full budget")
     var unpricedUsage = CCSwitchUsageSnapshot(available: true)
     unpricedUsage.weekRequests = 1
     precondition(unpricedUsage.weekSpend == nil, "Unpriced rows must not be reported as zero spend")
     let usageWeekStart = CCSwitchUsageStore.weekStart(usageNow, calendar: usageCalendar)
     precondition(usageCalendar.component(.weekday, from: usageWeekStart) == 2, "Weekly budget must start on Monday")
     precondition(usageCalendar.startOfDay(for: usageWeekStart) == usageWeekStart)
+    precondition(MagpieUsageStore.weekPeriod(usageNow, calendar: usageCalendar) == "2026-12-07..2026-12-11")
+    precondition(MagpieUsageStore.weekPeriod(usageWeekStart, calendar: usageCalendar) == "2026-12-07..2026-12-07")
     let missingUsage = CCSwitchUsageStore.read(databasePath: URL(fileURLWithPath: "/nonexistent/aidock-usage.db"), calendar: usageCalendar)
     precondition(!missingUsage.available && missingUsage.note != nil)
     let oldUsageDB = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("aidock-usage-old-\(UUID().uuidString).db")
@@ -2679,10 +3329,10 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.magpieUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224),
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 204),
                  "A source covering Codex should replace the native Codex card")
     let usageDashboard = fixture.dashboardView(state: .normal)
-    precondition(usageDashboard.frame.height == 168, "One source usage card must keep the compact height")
+    precondition(usageDashboard.frame.height == 148, "One source usage card must keep the compact height")
     let quotaCard = usageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
     let usageCard = usageDashboard.subviews.first { $0.identifier?.rawValue == "cc-switch-usage-card" }
     precondition(quotaCard == nil && usageCard != nil, "Codex must hide when cc-switch covers it")
@@ -2697,7 +3347,7 @@ if CommandLine.arguments.contains("--self-test") {
     }
     fixture.usage.coversCodex = false
     let uncoveredUsageDashboard = fixture.dashboardView(state: .normal)
-    precondition(uncoveredUsageDashboard.frame.height == 242,
+    precondition(uncoveredUsageDashboard.frame.height == 236,
                  "Codex and cc-switch must both remain when the source does not cover Codex")
     let uncoveredQuotaCard = uncoveredUsageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
     let uncoveredSourceCard = uncoveredUsageDashboard.subviews.first { $0.identifier?.rawValue == "cc-switch-usage-card" }
@@ -2713,9 +3363,16 @@ if CommandLine.arguments.contains("--self-test") {
     let threeButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(threeButtons.count == 3)
     precondition(threeButtons.allSatisfy { $0 is HoverButton })
-    precondition(threeButtons.allSatisfy { $0.frame.width == 96 && !$0.title.contains("…") })
+    precondition(threeButtons.map { $0.frame.width } == [120, 120, 40])
     precondition(threeButtons.contains { $0.title == "cc-switch" && $0.image != nil })
-    precondition(threeButtons.contains { $0.title == "代理" })
+    func verifyVPN(_ buttons: [NSButton]) {
+        let vpn = buttons.filter { $0.identifier?.rawValue == "vpn-launcher" }
+        precondition(vpn.count == 1 && vpn[0].frame == NSRect(x: 262, y: 6, width: 40, height: 40))
+        precondition(vpn[0].title.isEmpty && vpn[0].imagePosition == .imageOnly && vpn[0].image != nil)
+        precondition(vpn[0].action == #selector(App.openProxy) && vpn[0].toolTip?.isEmpty == false)
+        precondition(buttons.dropLast().allSatisfy { !$0.frame.intersects(vpn[0].frame) })
+    }
+    verifyVPN(threeButtons)
     for button in threeButtons {
         let textWidth = (button.title as NSString).size(withAttributes: [.font: button.font!]).width
         precondition(textWidth <= button.frame.width - 30, "Launcher title must not clip: \(button.title)")
@@ -2724,7 +3381,8 @@ if CommandLine.arguments.contains("--self-test") {
     let englishButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(englishButtons.count == 3 && englishButtons.allSatisfy { !$0.title.contains("…") })
     precondition(englishButtons.contains { $0.title == "cc-switch" })
-    precondition(englishButtons.contains { $0.title == "Proxy" })
+    verifyVPN(englishButtons)
+    precondition(englishButtons.last?.toolTip?.hasPrefix(ProxyAppChoice.resolve() == nil ? "Choose" : "Open") == true)
     L10n.override = "zh-Hans"
     let magpieToday: [String: Any] = [
         "calls": 4, "errors": 1, "input": 1000, "output": 500,
@@ -2747,53 +3405,232 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.magpieUsageVisibilityOverride = true
     fixture.ccSwitchUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 224),
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 264),
                  "Magpie covering Codex should use one usage card")
     let magpieOnly = fixture.dashboardView(state: .normal)
-    precondition(magpieOnly.frame.height == 168)
+    precondition(magpieOnly.frame.height == 208)
     precondition(magpieOnly.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
     precondition(!magpieOnly.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
-    precondition(abs((fixture.combinedWeeklySpend ?? -1) - 0.75) < 0.0001)
+    precondition(abs((fixture.combinedSpend ?? -1) - 0.75) < 0.0001)
     precondition(abs((fixture.sharedBudgetRemaining ?? -1) - 0.925) < 0.0001)
-    precondition(fixture.menuQuotaSource == "budget" && fixture.menuQuotaText.contains("93%"))
+    precondition(fixture.showsBudget && fixture.menuQuotaText.contains("93%"))
+    let activity: [String: Any] = ["providers": [["id": "relay", "calls": 4]]]
+    let relay: [String: Any] = ["provider": "relay", "kind": "balance", "balance": "¥30.84"]
+    let other: [String: Any] = ["provider": "another", "kind": "balance", "balance": "$20"]
+    let allowance = MagpieAllowance.read(["data": [other, relay]], usage: activity)
+    precondition(allowance?.summary == "余额 ¥30.84")
+    precondition(MagpieAllowance.read(["data": [other]], usage: activity) == nil)
+    precondition(MagpieAllowance.read(["data": [relay, relay]], usage: activity) == nil)
+    var keyedActivity = activity
+    keyedActivity["providerKeys"] = [["provider": "relay", "providerKeyId": "a", "calls": 4]]
+    var matching = relay, unrelated = relay
+    matching["pin"] = "relay/a"
+    unrelated["pin"] = "relay/b"
+    unrelated["last"] = true
+    unrelated["balance"] = "$9"
+    precondition(MagpieAllowance.read(["data": [unrelated, matching]], usage: keyedActivity)?.balance == "¥30.84")
+    precondition(MagpieAllowance.read(["data": [unrelated]], usage: keyedActivity) == nil)
+    var stale = relay
+    stale["readError"] = "unavailable"
+    precondition(MagpieAllowance.read(["data": [stale]], usage: activity) == nil)
+    var cachedWallet = relay
+    cachedWallet["readAt"] = "2020-12-11T10:30:25.123456789+08:00"
+    cachedWallet["asOf"] = "2020-12-11T02:31:00Z"
+    let cached = MagpieAllowance.read(["data": [cachedWallet]], usage: activity)!
+    precondition(cached.cached && cached.readAt != nil && cached.summary == "余量待更新")
+    precondition(!cached.isStale(at: cached.readAt!.addingTimeInterval(899)))
+    precondition(cached.isStale(at: cached.readAt!.addingTimeInterval(900)))
+    cachedWallet.removeValue(forKey: "readAt")
+    let fallbackDate = MagpieAllowance.read(["data": [cachedWallet]], usage: activity)!.readAt!
+    precondition(abs(fallbackDate.timeIntervalSince(cached.readAt!) - 34.877) < 0.01)
+    cachedWallet["asOf"] = "not-a-date"
+    precondition(MagpieAllowance.read(["data": [cachedWallet]], usage: activity) == nil)
+    cachedWallet.removeValue(forKey: "asOf")
+    fixture.magpieUsage.allowance = cached
+    let staleFields = fixture.dashboardView(state: .normal).subviews.compactMap { $0 as? NSTextField }
+    precondition(staleFields.contains { $0.stringValue == "余量待更新" && $0.toolTip?.contains("缓存于") == true })
+    precondition(!staleFields.contains { $0.toolTip?.contains("¥30.84") == true })
+    for invalid in ["—", "null", " "] {
+        cachedWallet["balance"] = invalid
+        precondition(MagpieAllowance.read(["data": [cachedWallet]], usage: activity) == nil)
+    }
+    var emptyWallet = relay
+    emptyWallet["balance"] = "$0.00"
+    emptyWallet["last"] = true
+    precondition(MagpieAllowance.read(["data": [relay, emptyWallet]], usage: activity)?.balance == "$0.00")
+    let sampleNow = Date()
+    func sample(_ amount: String, _ unit: String, scope: String? = "shared_pool",
+                status: String = "ok", age: Double = 0) -> MagpieAllowance? {
+        var row = relay
+        row["readAt"] = sampleNow.ISO8601Format()
+        let updated = sampleNow.addingTimeInterval(-age).ISO8601Format()
+        let scopeField = scope.map { " · Scope \($0)" } ?? ""
+        row["balance"] = "Remaining \(amount) · Unit \(unit)\(scopeField) · Status \(status) · Updated \(updated)"
+        return MagpieAllowance.read(["data": [row]], usage: activity)
+    }
+    let pool = sample("0.00", "CNY")!
+    precondition(pool.summary == "共享 ¥0.00" && pool.readTimeText.contains("上游采样于"))
+    precondition(sample("4.25", "USD", scope: "individual")?.summary == "余额 $4.25")
+    precondition(sample("12.50", "credits", scope: "unknown")?.summary == "12.50 credits")
+    precondition(sample("500.00", "tokens")?.summary == "共享 500 tokens")
+    precondition(sample("—", "CNY") == nil && sample("nan", "USD") == nil)
+    precondition(sample("0.00", "USD", status: "unavailable") == nil)
+    precondition(sample("1.00", "USD", status: "stale")?.summary == "余量待更新")
+    precondition(sample("1.00", "CNY", age: 901)?.isStale(at: sampleNow) == true)
+    precondition(sample("1.00", "CNY", age: -120)?.isStale(at: sampleNow) == true)
+    precondition(sample("5.00", "unknown") == nil)
+    let wallet = sample("0.00", "USD", scope: nil)
+    precondition(wallet?.summary == "余额 $0.00" && wallet?.upstream?.scope == "unknown")
+    precondition(sample("8.25", "CNY", scope: "—")?.summary == "余额 ¥8.25")
+    precondition(sample("-1.00", "USD", scope: nil) == nil)
+    precondition(sample("5.00", "USD", scope: "unknown · Unit CNY") == nil)
+    precondition(sample("12.00", "USD", scope: nil, status: "unavailable") == nil)
+    L10n.override = "en"
+    precondition(pool.summary == "Pool ¥0.00" && pool.readTimeText.contains("Upstream sample"))
+    L10n.override = "zh-Hans"
+    print("PASS: provider scope and units, real zero, unknown values, upstream freshness independent of Magpie")
+    let plan: [String: Any] = ["provider": "relay", "kind": "plan", "windows": [
+        ["name": "stale", "remaining": 100.0, "notReadSince": "2026-12-01"],
+        ["name": "Weekly", "remaining": 42.0]
+    ]]
+    precondition(MagpieAllowance.read(["data": [plan]], usage: activity)?.windows == ["Weekly 余 42%"])
+    let monthReset = sampleNow.addingTimeInterval(86400)
+    let monthWindow: [String: Any] = ["name": "relaymonth", "group": true, "aside": true,
+                                     "remaining": 37.5, "resetsAt": monthReset.ISO8601Format()]
+    func monthlySample(_ changes: [String: Any] = [:]) -> MagpieAllowance? {
+        var row = matching
+        row["readAt"] = sampleNow.ISO8601Format()
+        row["windows"] = [monthWindow.merging(changes) { _, replacement in replacement }]
+        return MagpieAllowance.read(["data": [unrelated, row]], usage: keyedActivity)
+    }
+    let monthly = monthlySample()!
+    precondition(monthly.currentMonth(at: sampleNow)?.remaining == 0.375 && monthly.windows.isEmpty)
+    precondition(monthlySample(["remaining": 0])?.currentMonth(at: sampleNow)?.remaining == 0)
+    precondition(monthlySample(["remaining": 100])?.currentMonth(at: sampleNow)?.remaining == 1)
+    precondition(monthly.currentMonth(at: sampleNow.addingTimeInterval(901)) == nil)
+    for invalid: [String: Any] in [["name": "other"], ["group": false], ["aside": false], ["notReadSince": "old"],
+                                   ["remaining": true], ["remaining": -1], ["remaining": 101], ["remaining": NSNull()],
+                                   ["unlimited": true], ["resetsAt": sampleNow.ISO8601Format()]] {
+        precondition(monthlySample(invalid)?.currentMonth(at: sampleNow) == nil)
+    }
+    fixture.magpieUsage.allowance = monthly
+    for budget in [0.0, 10.0] {
+        AppPreferences.store.set(budget, forKey: "deepseekWeeklyBudget")
+        let panel = fixture.dashboardView(state: .normal)
+        let tracks = panel.subviews.compactMap { $0 as? UsageTrackBackgroundView }
+        let monthTrack = tracks.first { $0.identifier?.rawValue == "magpie-monthly-quota" }!
+        precondition(monthTrack.subviews.first?.frame.width == 272 * 0.375)
+        precondition(tracks.count == (budget == 0 ? 1 : 2))
+        precondition(panel.frame.height == (budget == 0 ? 186 : 246))
+        precondition(tracks.allSatisfy { $0 === monthTrack || !$0.frame.intersects(monthTrack.frame) })
+        let fields = panel.subviews.compactMap { $0 as? NSTextField }
+        let caption = fields.first { $0.stringValue == "本月额度剩余" }!
+        let percent = fields.first { $0.stringValue == "38%" }!
+        precondition(caption.frame.midY == percent.frame.midY && caption.frame.maxX < percent.frame.minX)
+        precondition(caption.frame.minY > monthTrack.frame.maxY)
+        precondition(fields.allSatisfy { !$0.frame.intersects(monthTrack.frame) })
+        precondition(fields.contains { $0.stringValue == "余额 ¥30.84" })
+    }
+    print("PASS: Magpie monthly statistics, bounds, reset, expiry and separate weekly budget track")
+    fixture.magpieUsage.allowance = allowance
+    for language in ["en", "zh-Hans"] {
+        L10n.override = language
+        let fields = fixture.dashboardView(state: .normal).subviews.compactMap { $0 as? NSTextField }
+        let balance = fields.first { $0.stringValue.contains("¥30.84") }
+        let budget = fields.first { $0.stringValue.contains("93%") }
+        precondition(balance != nil && budget != nil && !balance!.frame.intersects(budget!.frame))
+        precondition([balance!, budget!].allSatisfy { $0.attributedStringValue.size().width <= $0.frame.width })
+    }
+    var unpricedToday = magpieToday
+    unpricedToday["unpriced"] = 3
+    var unpricedWeek = magpieWeek
+    unpricedWeek["unpriced"] = 5
+    fixture.magpieUsage = MagpieUsageSnapshot.decode(today: unpricedToday, week: unpricedWeek)
+    precondition(fixture.magpieUsage.todaySpend == nil && fixture.combinedSpend == nil)
+    precondition(fixture.menuRemaining == nil && fixture.magpieUsage.totalTokensToday == 1500)
+    fixture.magpieUsage = magpie
+    print("PASS: provider allowance matching, bilingual balance and budget, ambiguous, stale and unpriced data")
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 342))
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 380))
     let bothSources = fixture.dashboardView(state: .normal)
-    precondition(bothSources.frame.height == 242)
+    precondition(bothSources.frame.height == 276)
+    precondition(bothSources.subviews.filter { $0 is UsageTrackBackgroundView }.count == 1,
+                 "Two usage sources share one weekly budget bar")
     precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" })
     precondition(bothSources.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
-    precondition(abs((fixture.combinedWeeklySpend ?? -1) - 6.10) < 0.0001,
+    precondition(abs((fixture.combinedSpend ?? -1) - 6.10) < 0.0001,
                  "One shared budget must sum all active usage sources")
     precondition(abs((fixture.sharedBudgetRemaining ?? -1) - 0.39) < 0.0001)
-    precondition(fixture.menuQuotaSource == "budget" && fixture.menuQuotaText.contains("39%"))
+    precondition(fixture.showsBudget && fixture.menuQuotaText.contains("39%"))
+    AppPreferences.store.removeObject(forKey: "budgetPeriod")
+    precondition(BudgetPeriod.selected == .week && BudgetPeriod.week.amount == 10)
+    let range = "2026-12-01..2026-12-11"
+    let monthData: [String: Any] = ["period": range, "calls": 9, "cost": 2.5, "unpriced": 0]
+    precondition(MagpieUsageStore.monthSpend(monthData, expectedPeriod: "another period") == nil)
+    precondition(MagpieUsageStore.monthSpend(["period": range, "calls": 1, "unpriced": 1, "cost": 0], expectedPeriod: range) == nil)
+    fixture.magpieUsage.monthSpend = MagpieUsageStore.monthSpend(monthData, expectedPeriod: range)
+    fixture.magpieUsage.allowance = monthly
+    for (index, period) in BudgetPeriod.allCases.enumerated() {
+        periodPicker.selectedSegment = index
+        fixture.setBudgetPeriod(periodPicker)
+        precondition(BudgetPeriod.selected == period)
+        if let key = period.amountKey, period != .week { AppPreferences.store.set(20.0, forKey: key) }
+        let panel = fixture.dashboardView(state: .normal)
+        let bars = panel.subviews.compactMap { $0 as? UsageTrackBackgroundView }
+        precondition(bars.count == (period == .off ? 1 : 2))
+        precondition(bars.first?.identifier?.rawValue == "magpie-monthly-quota")
+        switch period {
+        case .off:
+            precondition(fixture.menuRemaining == 0.375 && fixture.menuQuotaText.contains("38%"))
+            fixture.weeklyRemaining = 0.6
+            fixture.magpieUsage.allowance = nil
+            precondition(fixture.menuRemaining == 0.6 && fixture.usageCards.contains(.codex))
+            fixture.magpieUsage.allowance = monthly
+            fixture.weeklyRemaining = savedRemaining
+        case .day:
+            precondition(abs((fixture.combinedSpend ?? -1) - 5.275) < 0.0001)
+        case .week:
+            precondition(abs((fixture.menuRemaining ?? -1) - 0.39) < 0.0001)
+        case .month:
+            precondition(abs((fixture.combinedSpend ?? -1) - 17.84) < 0.0001)
+            precondition(abs((fixture.menuRemaining ?? -1) - 0.108) < 0.0001)
+            fixture.magpieUsage.monthSpend = nil
+            precondition(fixture.menuRemaining == nil)
+        }
+    }
+    AppPreferences.store.set("week", forKey: "budgetPeriod")
+    fixture.magpieUsage = magpie
+    precondition(BudgetPeriod.selected.amount == 10)
+    print("PASS: budget off, daily, weekly and monthly totals, legacy amount and provider quota fallback")
     let fourButtons = fixture.launcherView()
     let fourLaunchers = fourButtons.subviews.compactMap { $0 as? NSButton }
-    precondition(fourLaunchers.count == 4 && fourButtons.frame.height == 96,
+    precondition(fourLaunchers.count == 4 && fourButtons.frame.height == 100,
                  "Four running apps must use a two-row launcher without clipping")
-    precondition(fourLaunchers.allSatisfy { $0.frame.width == 144 && !$0.title.contains("…") })
+    precondition(fourLaunchers.map { $0.frame.width } == [144, 144, 248, 40])
+    verifyVPN(fourLaunchers)
     precondition(fourLaunchers.contains { $0.title == "Magpie" })
     fixture.magpieUsage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = false
     fixture.refreshMenu(forcePanel: true)
     let codexAndMagpie = fixture.dashboardView(state: .normal)
-    precondition(codexAndMagpie.frame.height == 242)
+    precondition(codexAndMagpie.frame.height == 296)
     let codexWithMagpieCard = codexAndMagpie.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
     let lastMagpieCard = codexAndMagpie.subviews.first { $0.identifier?.rawValue == "magpie-usage-card" }
     let magpieConnectivityTitle = codexAndMagpie.subviews
         .compactMap { $0 as? NSTextField }.first { $0.stringValue == "ChatGPT" }
     precondition(codexWithMagpieCard != nil && lastMagpieCard != nil && magpieConnectivityTitle != nil)
-    if let lastMagpieCard, let magpieConnectivityTitle {
-        precondition(lastMagpieCard.frame.minY - magpieConnectivityTitle.frame.maxY == 8,
-                     "Magpie must keep 8 pt from connectivity")
-    }
+    let weeklyCard = codexAndMagpie.subviews.first { $0.identifier?.rawValue == "shared-budget-card" }!
+    precondition(lastMagpieCard!.frame.minY - weeklyCard.frame.maxY == 8)
+    precondition(weeklyCard.frame.minY - magpieConnectivityTitle!.frame.maxY == 8,
+                 "Shared budget must keep 8 pt from connectivity")
     fixture.usage.coversCodex = false
     fixture.ccSwitchUsageVisibilityOverride = true
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 416),
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 468),
                  "Three unsuppressed usage cards must expand the panel")
     let threeCards = fixture.dashboardView(state: .normal)
-    precondition(threeCards.frame.height == 316)
+    precondition(threeCards.frame.height == 364)
     precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "codex-quota-card" })
     precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" })
     precondition(threeCards.subviews.contains { $0.identifier?.rawValue == "magpie-usage-card" })
@@ -2811,11 +3648,13 @@ if CommandLine.arguments.contains("--self-test") {
     fixture.codexRunningOverride = false
     fixture.proxyRunningOverride = false
     fixture.refreshMenu(forcePanel: true)
-    precondition(fixture.launcherView().subviews.isEmpty, "Stopped apps must not leave launcher buttons")
-    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 126),
-                 "Without a running app or proxy, the overview must collapse to its content")
+    let vpnOnly = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
+    precondition(vpnOnly.count == 1)
+    verifyVPN(vpnOnly)
+    precondition(fixture.popoverContainer.frame.size == NSSize(width: 320, height: 202),
+                 "The VPN launcher must remain available with all apps stopped")
     let hiddenUsageDashboard = fixture.dashboardView(state: .normal)
-    precondition(hiddenUsageDashboard.frame.height == 126, "Hidden usage and connectivity must collapse the dashboard")
+    precondition(hiddenUsageDashboard.frame.height == 138, "Hidden usage and connectivity must collapse the dashboard")
     precondition(!hiddenUsageDashboard.subviews.contains { $0.identifier?.rawValue == "cc-switch-usage-card" },
                  "Disabled cc-switch usage must not render a placeholder card")
     let collapsedQuotaCard = hiddenUsageDashboard.subviews.first { $0.identifier?.rawValue == "codex-quota-card" }
@@ -2866,7 +3705,8 @@ if CommandLine.arguments.contains("--self-test") {
     AppPreferences.store.set(0.0, forKey: "deepseekWeeklyBudget")
     let twoButtons = fixture.launcherView().subviews.compactMap { $0 as? NSButton }
     precondition(twoButtons.count == 2)
-    precondition(twoButtons.allSatisfy { $0.frame.width == 144 })
+    precondition(twoButtons.map { $0.frame.width } == [248, 40])
+    verifyVPN(twoButtons)
     precondition(CCSwitchUsageSnapshot.parseBudget("12,5") == 12.5)
     precondition(CCSwitchUsageSnapshot.parseBudget(" 0 ") == 0)
     precondition(CCSwitchUsageSnapshot.parseBudget("-1") == nil)
@@ -2895,7 +3735,7 @@ if CommandLine.arguments.contains("--self-test") {
     for language in ["en", "zh-Hans"] {
         L10n.override = language
         let settings = fixture.settingsView()
-        precondition(settings.frame.size == NSSize(width:320,height:250))
+        precondition(settings.frame.size == NSSize(width: 320, height: 356))
         precondition(settings.subviews.allSatisfy { settings.bounds.contains($0.frame) })
         for field in settings.subviews.compactMap({ $0 as? NSTextField }) {
             precondition(field.attributedStringValue.size().width <= field.frame.width + 1, "Settings text overflow: " + field.stringValue)
@@ -2926,11 +3766,14 @@ if CommandLine.arguments.contains("--self-test") {
     }
     let magpie = MagpieUsageStore.read()
     if magpie.available {
-        print("Magpie: today \(CCSwitchUsageSnapshot.costText(magpie.todayCost)), week \(CCSwitchUsageSnapshot.costText(magpie.weekCost)), \(magpie.todayCalls)/\(magpie.weekCalls) requests, covers Codex \(magpie.coversCodex)")
+        print("Magpie: today \(CCSwitchUsageSnapshot.costText(magpie.todaySpend)), week \(CCSwitchUsageSnapshot.costText(magpie.weekSpend)), \(magpie.todayCalls)/\(magpie.weekCalls) requests, covers Codex \(magpie.coversCodex)")
+        print("Magpie allowance: \(magpie.allowance?.summary ?? "—"), unpriced today: \(magpie.todayUnpriced)")
     } else {
         print("Magpie usage unavailable: \(magpie.note ?? "unknown")")
     }
-    for target in ProbeTarget.allCases {
+    let activity = APIObservation.latest(magpie: MagpieApp.isRunning(), ccSwitch: CCSwitchApp.isRunning())
+    if let activity { print(activity.detail) }
+    for target in ProbeTarget.allCases where target != .chatGPT || activity == nil {
         print(probe(target).map { "\(target.name) HTTPS latency: \($0) ms" } ?? "\(target.name) HTTPS probe unavailable")
     }
 } else {

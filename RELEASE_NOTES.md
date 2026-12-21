@@ -1,3 +1,36 @@
+# Local candidate — build 52 / 1.0.0-rc.31
+
+- The API indicator shows OK for an HTTP 2xx response and an error for a failed request. Hover for time to first token when available.
+- The slow threshold applies only to ChatGPT and Google HTTPS checks.
+
+---
+
+# Build 51 / 1.0.0-rc.30
+
+- The center dot and main connectivity reading follow recent API requests from Magpie and cc-switch. Hover for the time and HTTP result. Timing reflects the first token when available.
+- The app checks local activity every 30 seconds. After five minutes of inactivity ChatGPT resumes as the primary HTTPS check while the selected proxy runs. Google stays independent.
+- A repeated observation of one failure counts once toward the optional sound alert.
+
+---
+
+# Build 50 / 1.0.0-rc.29
+
+- The Magpie card separates the provider balance, monthly quota bar and today's usage. Hover over the bar for the provider reset time.
+- Choose Off, Day, Week or Month in Settings. Each period remembers its own amount. Existing weekly budgets carry over. Off restores the actual quota on the menu bar, preferring a valid Magpie monthly window over Codex weekly quota.
+- Active usage sources share one budget card. Settings align controls in one column and hide the amount when budgeting is off.
+
+---
+
+# Build 49 / 1.0.0-rc.28
+
+- The round VPN launcher stays visible even when the selected app is closed. Click to open it, or choose a local app if the previous selection is unavailable. Connectivity and its separator still hide when the app stops.
+- Magpie's provider balance or plan allowance is separate from the weekly budget. AI Dock matches local usage with quota cards and leaves ambiguous or failed readings unknown.
+- Hover for Magpie's read or cache time when provided. Readings at least 15 minutes old show “Update due” instead of a stale amount. The time refers to Magpie, not the provider's sampling time.
+- Optional labelled Magpie fields can now carry the upstream sample time, unit and shared-pool status. A fresh gateway read cannot make a stale upstream sample current. The provider must supply the data.
+- Both budget sources now start on Monday at local midnight. Unpriced Magpie calls no longer produce a misleading full budget or zero total.
+
+---
+
 # December 15 update — build 48 / 1.0.0-rc.27
 
 - Moved the panel's outer edge from 9 pt to 5 pt below the menu bar. Native-resolution captures now show the same 13 px gap between the status selection and panel edge as the native menu reference.

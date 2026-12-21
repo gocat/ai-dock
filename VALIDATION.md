@@ -2,6 +2,26 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 52 / 1.0.0-rc.31
+
+All 17 self-test groups passed. An HTTP 200 fixture with a 15.3-second first token showed OK with the timing in the Chinese and English tooltips. HTTP 204 without timing also showed OK. An HTTP 429 fixture showed a rate limit and counted once across repeated checks. AppKit renders covered light and dark appearances.
+
+## Build 51 / 1.0.0-rc.30
+
+The 17 local self-test groups include recent API selection, first-token timing, partial and canceled records, stale data, imported cc-switch history, repeated observations and fallback. A live Magpie check selected a recent request and skipped the ChatGPT probe. AppKit fixtures covered successful API activity, HTTP 429 and 503, proxy stopped and the ChatGPT fallback. The cc-switch path used a local SQLite fixture. No live provider failure was induced.
+
+## Build 50 / 1.0.0-rc.29
+
+The 16 local self-test groups cover budget-period selection, legacy weekly amounts, day/week/month totals, missing prices, date ranges, monthly quota validity, and separate provider and budget bars. AppKit renders with synthetic data covered Chinese and English, light and dark appearances, one and multiple sources, and the amount row in both states. The local Magpie feed accepted a month-to-date range and supplied a matching statistics-only monthly window. Calendar rollover during actual sleep and multi-display placement still need hardware validation.
+
+## Build 49 / 1.0.0-rc.28: persistent VPN launcher and Magpie allowance
+
+Follow-up: 14 self-test groups pass including the optional labelled allowance format. A loopback mock of Magpie's quota response verified pinned provider selection with a shared USD balance and an upstream timestamp. Offscreen AppKit renders showed the shared-pool label alongside the budget in both languages. No real provider configuration or end-to-end upstream balance was verified.
+
+Freshness checks cover fractional RFC 3339 timestamps with offsets, fallback to the cache time, invalid timestamps, the 15-minute boundary and suppression of expired amounts in the tooltip. A simulated 503 on the quotas endpoint left both today's and the week's usage intact.
+
+Local build, signature verification and 13 self-test groups passed. Offscreen AppKit renders covered the round VPN launcher with the proxy stopped and running, both languages, light and dark appearances, and the four-button layout. Live Magpie accepted Monday-to-today queries and returned usage with unpriced calls and no matching allowance. A loopback fixture verified the separate balance and weekly totals with two provider keys. A live upstream balance remains unverified pending provider configuration. No VPN connection was initiated.
+
 ## Build 48 / 1.0.0-rc.27: native panel gap and translucent separator
 
 Local `build.sh` compiled, ad-hoc signed and passed all 12 self-test groups. New assertions lock the 5 pt menu-bar gap, the appearance-aware separator colors, its fixed 296×1 pt geometry, and its absence when the proxy is stopped. The dark separator resolves to white at 14% opacity; the light separator remains black at 12% opacity.
