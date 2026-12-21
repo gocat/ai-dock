@@ -79,7 +79,7 @@ Remaining: remaining; Unit: unit; Scope: scope; Status: status; Updated: updated
 
 支持 `CNY`、`USD`、`credits` 和 `tokens`。`Scope: scope;` 可省略，未提供归属时不推断。`shared_pool` 单独标为共享；`individual` 表示个人，`unknown` 不推断归属。`status=ok` 且采样未过期才显示数值，`stale` 或采样满 15 分钟提示更新。缺少必填字段或不可用时不计为零；此映射下 `-1` 不作为钱包余额。原有普通余额格式仍可用。
 
-**轻量连接检测。** 每 30 秒检查正在运行的 Magpie 和 cc-switch。取最近 5 分钟内最新的真实 API 结果，显示首个 token 耗时或具体错误。悬停可查看请求时间。Magpie 只读取本机 ~/.config/magpie/usage.jsonl 末尾最多 32 KiB 的完整记录，cc-switch 使用本机代理请求记录。AI Dock 只解析必要状态字段，检测本身不发起模型调用。
+**轻量连接检测。** 每 30 秒检查正在运行的 Magpie 和 cc-switch。取最近 5 分钟内最新的真实 API 结果。HTTP 2xx 显示“正常”，失败时显示具体错误。悬停可查看请求时间、HTTP 状态和首个 token 等待时间（如有）。Magpie 只读取本机 ~/.config/magpie/usage.jsonl 末尾最多 32 KiB 的完整记录，cc-switch 使用本机代理请求记录。AI Dock 只解析必要状态字段，检测本身不发起模型调用。
 
 选定代理运行时检测 Google。使用官方 ChatGPT 或没有近期可识别的 API 结果时，同时检测 ChatGPT。
 
@@ -96,7 +96,7 @@ Remaining: remaining; Unit: unit; Scope: scope; Status: status; Updated: updated
 
 - Codex 额度每 5 分钟读取一次，也可手动刷新。cc-switch 本地数据库与 Magpie 聚合接口同样每 5 分钟重读。合盖唤醒约 5 秒后自动补一次刷新，同一次唤醒的重复通知合并为一次。
 - 面板关闭时只更新菜单栏图标与悬停说明，打开面板才重建界面；这不改变检测频率和请求数量。
-- 默认慢速阈值 3000 ms，可选 1000 / 2000 / 3000 / 5000 ms。
+- 偏慢阈值仅用于 ChatGPT 和 Google 的 HTTPS 检测，默认 3000 ms，可选 1000 / 2000 / 3000 / 5000 ms。
 - 连通性异常**不弹窗**：只更新菜单栏图标与面板状态，不打断当前操作。
 - 若开启“故障提示音”，开启时会立即试听；同一主服务连续观测到 2 次独立失败后触发一次。同轮故障不重复，连续 3 次成功后重新启用，两次至少间隔 30 分钟。
 - 上述计数和冷却只在当前运行期间保存。Google 不触发提示音。
@@ -148,4 +148,4 @@ defaults read "/Applications/AI Dock.app/Contents/Info" CFBundleShortVersionStri
 
 ## 1.0 候选版设置
 
-当前本地候选为 `1.0.0-rc.30`（build 51）。设置与首页在同一面板中切换。预算关闭时设置页收起金额行，输入框默认不抢焦点。空输入恢复原值，输入 0 清除当前周期金额。开机启动默认关闭。
+当前本地候选为 `1.0.0-rc.31`（build 52）。设置与首页在同一面板中切换。预算关闭时设置页收起金额行，输入框默认不抢焦点。空输入恢复原值，输入 0 清除当前周期金额。开机启动默认关闭。

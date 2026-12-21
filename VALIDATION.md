@@ -2,6 +2,10 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 52 / 1.0.0-rc.31
+
+All 17 self-test groups passed. An HTTP 200 fixture with a 15.3-second first token showed OK with the timing in the Chinese and English tooltips. HTTP 204 without timing also showed OK. An HTTP 429 fixture showed a rate limit and counted once across repeated checks. AppKit renders covered light and dark appearances.
+
 ## Build 51 / 1.0.0-rc.30
 
 The 17 local self-test groups include recent API selection, first-token timing, partial and canceled records, stale data, imported cc-switch history, repeated observations and fallback. A live Magpie check selected a recent request and skipped the ChatGPT probe. AppKit fixtures covered successful API activity, HTTP 429 and 503, proxy stopped and the ChatGPT fallback. The cc-switch path used a local SQLite fixture. No live provider failure was induced.

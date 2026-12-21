@@ -1,4 +1,11 @@
-# Local candidate — build 51 / 1.0.0-rc.30
+# Local candidate — build 52 / 1.0.0-rc.31
+
+- The API indicator shows OK for an HTTP 2xx response and an error for a failed request. Hover for time to first token when available.
+- The slow threshold applies only to ChatGPT and Google HTTPS checks.
+
+---
+
+# Build 51 / 1.0.0-rc.30
 
 - The center dot and main connectivity reading follow recent API requests from Magpie and cc-switch. Hover for the time and HTTP result. Timing reflects the first token when available.
 - The app checks local activity every 30 seconds. After five minutes of inactivity ChatGPT resumes as the primary HTTPS check while the selected proxy runs. Google stays independent.

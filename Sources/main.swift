@@ -699,15 +699,10 @@ struct APIObservation: Equatable {
         }
     }
     var succeeded: Bool { (200..<300).contains(status) }
-    func state(threshold: Int) -> ProbeState {
-        guard succeeded else { return .failed }
-        return (firstTokenMS ?? 0) > threshold ? .slow : .normal
-    }
+    var state: ProbeState { succeeded ? .normal : .failed }
     var value: String {
+        if succeeded { return L("正常") }
         switch status {
-        case 200..<300:
-            guard let ms = firstTokenMS, ms > 0 else { return L("正常") }
-            return ms >= 1000 ? String(format: "%.1f s", Double(ms) / 1000) : "\(ms) ms"
         case 0: return L("未连通")
         case 401: return T("认证失败", "Auth error")
         case 402: return T("余额不足", "Payment")
@@ -722,7 +717,10 @@ struct APIObservation: Equatable {
         let result = status == 0 ? value : "HTTP \(status)"
         var parts = [source.rawValue, title, T("最近请求 \(timestamp)", "Last request \(timestamp)"), result]
         if succeeded, let ms = firstTokenMS, ms > 0 {
-            parts.append(T("首个 token 耗时 \(ms) ms", "Time to first token \(ms) ms"))
+            let duration = ms >= 1000
+                ? String(format: "%.1f", Double(ms) / 1000) + T(" 秒", " s")
+                : "\(ms) ms"
+            parts.append(T("首个 token 等待 \(duration)", "Time to first token \(duration)"))
         } else if !succeeded && value != result { parts.append(value) }
         return parts.joined(separator: " · ")
     }
@@ -1760,7 +1758,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var primaryGeneration = 0
     private var googleGeneration = 0
     private var primaryState: ProbeState {
-        if let apiObservation { return apiObservation.state(threshold: threshold) }
+        if let apiObservation { return apiObservation.state }
         return proxyRunning ? ProbeState.state(checked: checked, latency: latency, threshold: threshold) : .unknown
     }
     private var showConnectivity: Bool { apiObservation != nil || proxyRunning }
@@ -2235,14 +2233,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             view.addSubview(budget)
         }
 
-        row(T("偏慢阈值", "Slow if above"), center: 149)
+        row(L("HTTPS 偏慢阈值"), center: 149)
         let choices = NSSegmentedControl(labels: [L("1 秒"), L("2 秒"), L("3 秒"), L("5 秒")], trackingMode: .selectOne,
                                          target: self, action: #selector(setThresholdChoice(_:)))
         choices.controlSize = .small;choices.font = .systemFont(ofSize:11)
         choices.frame=controlFrame(center: 149, height: 20)
         choices.selectedSegment=[1000,2000,3000,5000].firstIndex(of:threshold) ?? 2
-        choices.setAccessibilityLabel(L("延迟超过所选时间时显示偏慢"))
-        choices.toolTip=L("仅改变偏慢状态标识，不触发弹窗提醒");view.addSubview(choices)
+        choices.setAccessibilityLabel(L("HTTPS 偏慢阈值"))
+        choices.toolTip = L("仅用于 ChatGPT 和 Google 的 HTTPS 检测")
+        view.addSubview(choices)
 
         func toggleRow(_ title:String,_ centerY:CGFloat,_ state:NSControl.StateValue,_ action:Selector) {
             let label=text(title,16,centerY-10,224)
@@ -3152,7 +3151,7 @@ if CommandLine.arguments.contains("--self-test") {
     let apiTime = Date(timeIntervalSince1970: 1_800_000_000)
     let apiFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let history = """
-    {"t":"\(apiTime.addingTimeInterval(-25).ISO8601Format())","provider":"relay","status":200,"ms":21000,"ttft_ms":240}
+    {"t":"\(apiTime.addingTimeInterval(-25).ISO8601Format())","provider":"relay","status":200,"ms":21000,"ttft_ms":15300}
     {"t":"\(apiTime.ISO8601Format())","provider":"relay","status":499}
     {"partial":
     """
@@ -3160,24 +3159,31 @@ if CommandLine.arguments.contains("--self-test") {
     let good = APIObservation.magpie(from: apiFile, now: apiTime)!
     precondition(APIObservation.magpie(from: apiFile, now: apiTime.addingTimeInterval(300)) == nil)
     try? FileManager.default.removeItem(at: apiFile)
-    precondition(good.title == "Relay API" && good.value == "240 ms" && !good.isRecent(at: apiTime.addingTimeInterval(296)))
-    precondition(good.state(threshold: 200) == .slow && good.state(threshold: 3000) == .normal)
+    precondition(good.title == "Relay API" && !good.isRecent(at: apiTime.addingTimeInterval(296)))
+    precondition(good.state == .normal && good.value == "正常" && good.detail.contains("首个 token 等待 15.3 秒"))
+    let untimed = APIObservation(source: .ccSwitch, provider: "other", time: apiTime, status: 204, firstTokenMS: nil)
+    precondition(untimed.state == .normal && untimed.value == "正常" && !untimed.detail.contains("token"))
+    L10n.override = "en"
+    precondition(good.value == "OK" && good.detail.contains("Time to first token 15.3 s"))
+    L10n.override = "zh-Hans"
     fixture.applyPrimary(good, httpsChecked: false, httpsLatency: nil)
     let apiPanel = fixture.dashboardView(state: .normal)
     let apiFields = apiPanel.subviews.compactMap { $0 as? NSTextField }
-    precondition(apiFields.contains { $0.stringValue == "Relay API" })
+    precondition(apiFields.contains { $0.stringValue == "Relay API" && $0.toolTip == good.detail })
+    precondition(apiFields.contains { $0.stringValue == "正常" && $0.toolTip == good.detail })
+    precondition(!apiFields.contains { $0.stringValue.contains("15.3") })
     precondition(apiFields.contains { $0.stringValue == "Google" } && !apiFields.contains { $0.stringValue == "ChatGPT" })
     let limited = APIObservation(source: .magpie, provider: "relay", time: apiTime, status: 429, firstTokenMS: nil)
     fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
     fixture.applyPrimary(limited, httpsChecked: false, httpsLatency: nil)
-    precondition(limited.value == "限流" && fixture.reminder.failures == 1)
+    precondition(limited.state == .failed && limited.value == "限流" && fixture.reminder.failures == 1)
     fixture.proxyRunningOverride = false
     let standalone = fixture.dashboardView(state: .failed).subviews.compactMap { $0 as? NSTextField }
     precondition(standalone.contains { $0.stringValue == "限流" } && !standalone.contains { $0.stringValue == "Google" })
     fixture.proxyRunningOverride = true
     fixture.applyPrimary(nil, httpsChecked: true, httpsLatency: 120)
     precondition(fixture.apiObservation == nil && fixture.reminder.failures == 0 && fixture.latency == 120)
-    print("PASS: local API status, first-token time, incomplete tails, expiry, deduplication and ChatGPT fallback")
+    print("PASS: HTTP-based API status, bilingual first-token tooltip, partial records, expiry, deduplication and fallback")
     let w:[String:Any] = ["usedPercent":19.0,"windowDurationMins":10080,"resetsAt":1794882500.0]
     precondition(Quota.lines(["rateLimits":["primary":w]])[0].contains("81%"))
     precondition(Quota.lines([:]) == ["当前账户未提供额度数据"])
