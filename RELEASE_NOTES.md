@@ -1,4 +1,12 @@
-# Local candidate — build 49 / 1.0.0-rc.28
+# Local candidate — build 50 / 1.0.0-rc.29
+
+- The Magpie card separates the provider balance, monthly quota bar and today's usage. Hover over the bar for the provider reset time.
+- Choose Off, Day, Week or Month in Settings. Each period remembers its own amount. Existing weekly budgets carry over. Off restores the actual quota on the menu bar, preferring a valid Magpie monthly window over Codex weekly quota.
+- Active usage sources share one budget card. Settings align controls in one column and hide the amount when budgeting is off.
+
+---
+
+# Build 49 / 1.0.0-rc.28
 
 - The round VPN launcher stays visible even when the selected app is closed. Click to open it, or choose a local app if the previous selection is unavailable. Connectivity and its separator still hide when the app stops.
 - Magpie's provider balance or plan allowance is separate from the weekly budget. AI Dock matches local usage with quota cards and leaves ambiguous or failed readings unknown.

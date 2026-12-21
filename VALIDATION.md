@@ -2,6 +2,10 @@
 
 Status: source repository is public. The local 1.0 candidate is not a final release; owner acceptance remains pending. Older entries below are historical and may describe superseded implementations.
 
+## Build 50 / 1.0.0-rc.29
+
+The 16 local self-test groups cover budget-period selection, legacy weekly amounts, day/week/month totals, missing prices, date ranges, monthly quota validity, and separate provider and budget bars. AppKit renders with synthetic data covered Chinese and English, light and dark appearances, one and multiple sources, and the amount row in both states. The local Magpie feed accepted a month-to-date range and supplied a matching statistics-only monthly window. Calendar rollover during actual sleep and multi-display placement still need hardware validation.
+
 ## Build 49 / 1.0.0-rc.28: persistent VPN launcher and Magpie allowance
 
 Follow-up: 14 self-test groups pass including the optional labelled allowance format. A loopback mock of Magpie's quota response verified pinned provider selection with a shared USD balance and an upstream timestamp. Offscreen AppKit renders showed the shared-pool label alongside the budget in both languages. No real provider configuration or end-to-end upstream balance was verified.
